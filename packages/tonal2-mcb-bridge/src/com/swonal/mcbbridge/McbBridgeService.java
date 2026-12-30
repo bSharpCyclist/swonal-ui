@@ -211,6 +211,19 @@ public class McbBridgeService extends Service {
         if (!bound.get()) {
             bindMcbService();
         }
+        if (intent != null && intent.getBooleanExtra("launch_kiosk", false)) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                try {
+                    Intent kiosk = new Intent();
+                    kiosk.setComponent(new ComponentName("com.swonal.kiosk", "com.swonal.kiosk.ui.MainActivity"));
+                    kiosk.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    startActivity(kiosk);
+                    Log.i(TAG, "Launched com.swonal.kiosk/.ui.MainActivity from McbBridgeService");
+                } catch (Throwable t) {
+                    Log.e(TAG, "Failed launching Swonal Kiosk: " + t, t);
+                }
+            }, 2000L);
+        }
         return START_STICKY;
     }
 
