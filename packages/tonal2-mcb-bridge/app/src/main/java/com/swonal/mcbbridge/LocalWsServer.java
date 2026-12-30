@@ -1,8 +1,5 @@
 package com.swonal.mcbbridge;
 
-import android.util.Base64;
-import android.util.Log;
-
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -14,40 +11,71 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Loopback-only (127.0.0.1:8765) HTTP + RFC 6455 WebSocket server for Stage 2 MCB Bridge.
+ * Loopback-only ({@code 127.0.0.1}) HTTP + RFC 6455 WebSocket server for the Tonal 2 MCB Bridge.
+ * Pure Java with zero Android imports so it can be exercised directly in JVM integration tests.
  */
 public class LocalWsServer {
-    private static final String TAG = "SwonalMcbBridge";
+    public static final int DEFAULT_PORT = 8765;
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    private static final int MAX_HTTP_BODY_BYTES = 64 * 1024;
+    private static final char[] BASE64_ALPHABET =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
 
-    private final McbBridgeService service;
+    private final McbBridgeCore core;
+    private final int configuredPort;
+    private final BridgeLogger log;
+
     private volatile boolean running = false;
-    private ServerSocket serverSocket;
+    private volatile ServerSocket serverSocket;
+    private volatile int boundPort = -1;
+    private final CountDownLatch boundLatch = new CountDownLatch(1);
     private final CopyOnWriteArrayList<WsClient> clients = new CopyOnWriteArrayList<>();
     private ScheduledExecutorService ticker;
-    private volatile long lastBroadcastMs = 0;
+    private volatile long lastBroadcastMs = 0L;
 
-    public LocalWsServer(McbBridgeService service) {
-        this.service = service;
+    public LocalWsServer(McbBridgeCore core) {
+        this(core, DEFAULT_PORT, BridgeLogger.NOOP);
+    }
+
+    public LocalWsServer(McbBridgeCore core, int port, BridgeLogger log) {
+        this.core = core;
+        this.configuredPort = port;
+        this.log = log != null ? log : BridgeLogger.NOOP;
     }
 
     public int clientCount() {
         return clients.size();
     }
 
+    public int getBoundPort() {
+        return boundPort;
+    }
+
+    public boolean awaitBound(long timeoutMs) throws InterruptedException {
+        return boundLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && boundPort > 0;
+    }
+
     public void start() {
         running = true;
-        new Thread(this::acceptLoop, "McbWsAccept").start();
-        ticker = Executors.newSingleThreadScheduledExecutor();
+        Thread acceptThread = new Thread(this::acceptLoop, "McbWsAccept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+        ticker = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "McbWsTicker");
+            t.setDaemon(true);
+            return t;
+        });
         ticker.scheduleAtFixedRate(() -> {
             if (!clients.isEmpty()) {
-                long now = System.currentTimeMillis();
+                long now = System.nanoTime() / 1_000_000L;
                 if (now - lastBroadcastMs >= 200) {
                     broadcastTelemetry(true);
                 }
@@ -63,14 +91,15 @@ public class LocalWsServer {
         } catch (IOException ignored) {}
         for (WsClient c : clients) c.close();
         clients.clear();
+        boundLatch.countDown();
     }
 
     public void broadcastTelemetry(boolean force) {
         if (clients.isEmpty()) return;
-        long now = System.currentTimeMillis();
+        long now = System.nanoTime() / 1_000_000L;
         if (!force && (now - lastBroadcastMs) < 33) return;
         lastBroadcastMs = now;
-        String payload = service.buildTelemetryJson();
+        String payload = core.buildTelemetryJson();
         for (WsClient c : clients) c.sendText(payload);
     }
 
@@ -80,7 +109,7 @@ public class LocalWsServer {
             JSONObject ev = new JSONObject();
             ev.put("type", "handle_event");
             ev.put("action", action);
-            ev.put("timestamp", System.currentTimeMillis() / 1000.0);
+            ev.put("timestamp", core.currentEpochMillis() / 1000.0);
             String payload = ev.toString();
             for (WsClient c : clients) c.sendText(payload);
         } catch (Throwable ignored) {}
@@ -94,7 +123,7 @@ public class LocalWsServer {
             ev.put("reason", reason);
             ev.put("source", source);
             ev.put("message", message);
-            ev.put("timestamp", System.currentTimeMillis() / 1000.0);
+            ev.put("timestamp", core.currentEpochMillis() / 1000.0);
             String payload = ev.toString();
             for (WsClient c : clients) c.sendText(payload);
         } catch (Throwable ignored) {}
@@ -102,14 +131,19 @@ public class LocalWsServer {
 
     private void acceptLoop() {
         try {
-            serverSocket = new ServerSocket(8765, 16, InetAddress.getByName("127.0.0.1"));
-            Log.i(TAG, "Listening loopback-only on 127.0.0.1:8765 (Stage 2)");
+            serverSocket = new ServerSocket(configuredPort, 16, InetAddress.getByName("127.0.0.1"));
+            boundPort = serverSocket.getLocalPort();
+            boundLatch.countDown();
+            log.info("Listening loopback-only on 127.0.0.1:" + boundPort);
             while (running) {
                 Socket sock = serverSocket.accept();
-                new Thread(() -> handleConnection(sock), "McbWsClient").start();
+                Thread clientThread = new Thread(() -> handleConnection(sock), "McbWsClient");
+                clientThread.setDaemon(true);
+                clientThread.start();
             }
         } catch (Throwable t) {
-            if (running) Log.e(TAG, "ServerSocket error: " + t, t);
+            boundLatch.countDown();
+            if (running) log.error("ServerSocket error: " + t, t);
         }
     }
 
@@ -132,14 +166,20 @@ public class LocalWsServer {
 
             String wsKey = null;
             String upgrade = null;
+            int contentLength = 0;
             String line;
             while ((line = readAsciiLine(in)) != null && !line.isEmpty()) {
                 int colon = line.indexOf(':');
                 if (colon > 0) {
-                    String k = line.substring(0, colon).trim().toLowerCase();
+                    String k = line.substring(0, colon).trim().toLowerCase(Locale.US);
                     String v = line.substring(colon + 1).trim();
                     if ("sec-websocket-key".equals(k)) wsKey = v;
-                    if ("upgrade".equals(k)) upgrade = v;
+                    else if ("upgrade".equals(k)) upgrade = v;
+                    else if ("content-length".equals(k)) {
+                        try {
+                            contentLength = Math.max(0, Integer.parseInt(v));
+                        } catch (NumberFormatException ignored) {}
+                    }
                 }
             }
 
@@ -154,48 +194,88 @@ public class LocalWsServer {
 
                 WsClient client = new WsClient(sock, out);
                 clients.add(client);
-                service.updateHeartbeat();
-                Log.i(TAG, "WS client connected (total=" + clients.size() + ")");
-                client.sendText(service.buildTelemetryJson());
+                core.updateHeartbeat();
+                log.info("WS client connected (total=" + clients.size() + ")");
+                client.sendText(core.buildTelemetryJson());
                 try {
                     readWsLoop(in, client);
                 } finally {
                     clients.remove(client);
                     client.close();
-                    Log.i(TAG, "WS client disconnected (total=" + clients.size() + ")");
-                    if (clients.isEmpty() && (service.weightEnabled || !service.lastIsRacked)) {
-                        service.triggerAsyncSafetyDisengage("WS_DISCONNECT", "All WebSocket clients disconnected while weight engaged");
+                    log.info("WS client disconnected (total=" + clients.size() + ")");
+                    if (clients.isEmpty() && core.isEngaged()) {
+                        core.triggerAsyncSafetyDisengage(
+                                "WS_DISCONNECT",
+                                "All WebSocket clients disconnected while weight engaged"
+                        );
                     }
                 }
                 return;
             }
 
+            String reqBody = "";
+            if (contentLength > 0 && contentLength <= MAX_HTTP_BODY_BYTES) {
+                byte[] buf = new byte[contentLength];
+                if (readFully(in, buf)) {
+                    reqBody = new String(buf, StandardCharsets.UTF_8);
+                }
+            }
+
             String body;
             int code = 200;
             if ("/health".equals(path)) {
-                body = service.buildHealthJson();
+                body = core.buildHealthJson();
             } else if ("/debug/mcb".equals(path)) {
-                body = service.buildDebugMcbJson();
+                body = core.buildDebugMcbJson();
             } else if ("/api/motor/disable".equals(path) && "POST".equalsIgnoreCase(method)) {
-                boolean ok = service.disableWeightConfirmed("HTTP_API_DISABLE");
+                boolean ok = core.disableWeightConfirmed("HTTP_API_DISABLE");
                 code = ok ? 200 : 503;
                 body = new JSONObject()
                         .put("status", ok ? "ok" : "error")
-                        .put("weight_enabled", service.weightEnabled)
-                        .put("state", service.motorState)
+                        .put("weight_enabled", core.weightEnabled)
+                        .put("state", core.motorState)
                         .toString();
             } else if ("/api/motor/clear-fault".equals(path) && "POST".equalsIgnoreCase(method)) {
-                boolean ok = service.clearFault();
+                boolean ok = core.clearFault();
                 code = ok ? 200 : 409;
                 body = new JSONObject()
                         .put("status", ok ? "ok" : "error")
-                        .put("weight_enabled", service.weightEnabled)
-                        .put("state", service.motorState)
+                        .put("weight_enabled", core.weightEnabled)
+                        .put("state", core.motorState)
                         .toString();
+            } else if ("/api/mode/custom".equals(path) && "POST".equalsIgnoreCase(method)) {
+                boolean ok = core.ensureCustomMode();
+                code = ok ? 200 : 503;
+                body = new JSONObject()
+                        .put("status", ok ? "ok" : "error")
+                        .put("mode", "CUSTOM")
+                        .put("weight_enabled", core.weightEnabled)
+                        .put("state", core.motorState)
+                        .toString();
+            } else if ("/api/mock/ble-event".equals(path) && "POST".equalsIgnoreCase(method)) {
+                String action = "";
+                try {
+                    if (!reqBody.isEmpty()) {
+                        action = new JSONObject(reqBody).optString("action", "");
+                    }
+                } catch (Throwable ignored) {}
+                if ("emergency_stop".equals(action)) {
+                    boolean ok = core.disableWeightConfirmed("HTTP_EMERGENCY_STOP");
+                    code = ok ? 200 : 503;
+                    body = new JSONObject()
+                            .put("status", ok ? "ok" : "error")
+                            .put("weight_enabled", core.weightEnabled)
+                            .put("state", core.motorState)
+                            .toString();
+                } else {
+                    code = 400;
+                    body = "{\"detail\":\"Unsupported action on live hardware\"}";
+                }
             } else {
                 code = 404;
                 body = "{\"detail\":\"Not found\"}";
             }
+
             byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
             String hdr = "HTTP/1.1 " + code + (code == 200 ? " OK" : " Error") + "\r\n"
                     + "Content-Type: application/json\r\n"
@@ -251,21 +331,21 @@ public class LocalWsServer {
             String type = data.optString("type", "");
 
             if ("ping".equals(type)) {
-                service.updateHeartbeat();
+                core.updateHeartbeat();
                 client.sendText("{\"type\":\"pong\"}");
 
             } else if ("disable_weight".equals(type)) {
-                boolean ok = service.disableWeightConfirmed("WS_DISABLE");
+                boolean ok = core.disableWeightConfirmed("WS_DISABLE");
                 if (!ok) {
                     client.sendText(errorJson(type, "WEIGHT OFF not confirmed by board telemetry"));
                 }
 
             } else if ("enable_weight".equals(type)) {
-                String err = service.enableWeight();
+                String err = core.enableWeight();
                 if (err != null) client.sendText(errorJson(type, err));
 
             } else if ("toggle_weight".equals(type)) {
-                String err = service.toggleWeight();
+                String err = core.toggleWeight();
                 if (err != null) client.sendText(errorJson(type, err));
 
             } else if ("set_weight".equals(type)) {
@@ -273,7 +353,7 @@ public class LocalWsServer {
                 String profile = data.optString("profile", "standard");
                 int modPct = data.optInt("modifier_pct", 0);
                 boolean reqDis = data.optBoolean("require_disengaged", false);
-                String err = service.setTargetWeight(w, profile, modPct, reqDis);
+                String err = core.setTargetWeight(w, profile, modPct, reqDis);
                 if (err != null) {
                     client.sendText(errorJson(type, err));
                 } else if (reqDis) {
@@ -283,7 +363,7 @@ public class LocalWsServer {
             } else if ("set_accessory".equals(type)) {
                 String acc = data.optString("accessory", "");
                 boolean reqDis = data.optBoolean("require_disengaged", false);
-                String err = service.setAccessory(acc, reqDis);
+                String err = core.setAccessory(acc, reqDis);
                 if (err != null) {
                     client.sendText(errorJson(type, err));
                 } else if (reqDis) {
@@ -292,30 +372,30 @@ public class LocalWsServer {
 
             } else if ("expect_accessory".equals(type)) {
                 if (data.isNull("accessory")) {
-                    service.expectedAccessory = null;
+                    core.expectedAccessory = null;
                 } else {
-                    service.expectedAccessory = data.optString("accessory", "").trim().toUpperCase();
+                    core.expectedAccessory = data.optString("accessory", "").trim().toUpperCase(Locale.US);
                 }
                 JSONObject reply = new JSONObject();
                 reply.put("type", "accessory_expectation");
-                reply.put("accessory", service.activeAccessory);
-                reply.put("expected_accessory", service.expectedAccessory == null ? JSONObject.NULL : service.expectedAccessory);
-                reply.put("button_engage_held", service.isAccessoryPending() || service.stepLoadHold || service.offTonalStepHeld);
+                reply.put("accessory", core.activeAccessory);
+                reply.put("expected_accessory", core.expectedAccessory == null ? JSONObject.NULL : core.expectedAccessory);
+                reply.put("button_engage_held", core.isButtonEngageHeld());
                 reply.put("persisted", true);
                 reply.put("request", data.isNull("request") ? JSONObject.NULL : data.optString("request", null));
                 client.sendText(reply.toString());
 
             } else if ("hold_button_engage".equals(type)) {
-                service.stepLoadHold = data.optBoolean("held", false);
+                core.stepLoadHold = data.optBoolean("held", false);
 
             } else if ("off_tonal_step".equals(type)) {
-                service.offTonalStepHeld = data.optBoolean("held", false);
+                core.offTonalStepHeld = data.optBoolean("held", false);
 
             } else if ("reset_reps".equals(type)) {
-                service.repCount = 0;
+                core.repCount = 0;
             }
         } catch (Throwable t) {
-            Log.w(TAG, "WS message error: " + t.getMessage());
+            log.warn("WS message error: " + t.getMessage());
         }
     }
 
@@ -364,10 +444,26 @@ public class LocalWsServer {
         return true;
     }
 
-    private static String computeWsAccept(String key) throws Exception {
+    static String computeWsAccept(String key) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-1");
         byte[] hash = md.digest((key + WS_GUID).getBytes(StandardCharsets.US_ASCII));
-        return Base64.encodeToString(hash, Base64.NO_WRAP);
+        return base64Encode(hash);
+    }
+
+    /** Pure-Java RFC 4648 Base64 encoder (API 23+ & JVM compatible without android.util.Base64). */
+    static String base64Encode(byte[] input) {
+        StringBuilder sb = new StringBuilder(((input.length + 2) / 3) * 4);
+        for (int i = 0; i < input.length; i += 3) {
+            int b0 = input[i] & 0xFF;
+            int b1 = (i + 1 < input.length) ? (input[i + 1] & 0xFF) : 0;
+            int b2 = (i + 2 < input.length) ? (input[i + 2] & 0xFF) : 0;
+            int triple = (b0 << 16) | (b1 << 8) | b2;
+            sb.append(BASE64_ALPHABET[(triple >>> 18) & 0x3F]);
+            sb.append(BASE64_ALPHABET[(triple >>> 12) & 0x3F]);
+            sb.append((i + 1 < input.length) ? BASE64_ALPHABET[(triple >>> 6) & 0x3F] : '=');
+            sb.append((i + 2 < input.length) ? BASE64_ALPHABET[triple & 0x3F] : '=');
+        }
+        return sb.toString();
     }
 
     private static class WsClient {

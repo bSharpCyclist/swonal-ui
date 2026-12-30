@@ -9,16 +9,29 @@ Unlike Tonal 1 (MediaTek MT8173 + `/dev/ttyACM0` USB CDC serial), Tonal 2 (Qualc
 Binding directly to Tonal's running `RiptMcbService` provides:
 - 50 Hz dual-cable telemetry (`0x1024`), arm height/rotation/angle sensors (`0x1020`/`0x1021`/`0x1025`), profile echo confirmation (`0x1023`), and Smart Handle/Bar BLE button events (`0x2003`) over plain JSON.
 - 100% offline operation with zero Termux/Python dependencies and no custom SPI/GPIO driver.
-- Non-destructive coexistence with Stock Tonal (no `MCBServiceElite` teardown needed; stock A/B fallback slot stays untouched).
+- Non-destructive coexistence with Stock Tonal (no `MCBServiceElite` teardown needed; the untouched Stock A/B fallback slot stays completely intact).
 
 ## Hardware Safety Invariants
 
 - **Loopback-only binding:** listens exclusively on `127.0.0.1:8765`.
-- **Tonal 2 per-cable limits:** enforces `5.0–125.0 lb` per cable (including mode extra load) and refuses weight/mode/accessory mutations while weight is engaged or telemetry is stale (`> 1500 ms`).
-- **Telemetry-confirmed `WEIGHT OFF`:** sends `RACK` (`msgtype: 4136`, `location: 0`, `rack_en: 1`) and requires 3 consecutive fresh `0x1024` frames confirming `is_racked == true` before leaving `FAULT` / reporting weight off.
-- **Heartbeat & disconnect watchdog:** disengages automatically if WebSocket heartbeats lapse (`> 5 s`) or all WebSocket clients disconnect while engaged.
-- **`BAR` tilt cutout:** disengages automatically if `|left - right| >= 35 cm` for `>= 250 ms` while `accessory == "BAR"` and engaged.
+- **Tonal 2 per-cable limits:** enforces `5.0–125.0 lb` per cable (including mode extra load) and refuses weight/mode/accessory mutations while weight is engaged, in `FAULT`, or while telemetry is stale (`> 1500 ms`).
+- **Telemetry-confirmed `WEIGHT OFF`:** sends `RACK` (`msgtype: 4136`, `location: 0`, `rack_en: 1`) and requires 3 consecutive fresh `0x1024` frames arriving *after* the command confirming `is_racked == true` before reporting weight off or leaving `FAULT`.
+- **Monotonic-clock watchdogs:** disengages automatically if WebSocket heartbeats lapse (`> 5 s`) or all WebSocket clients disconnect while engaged, immune to wall-clock/NTP jumps.
+- **`BAR` tilt cutout:** disengages automatically if `|left - right| >= 35 cm` continuously for `>= 250 ms` while `accessory == "BAR"` and engaged.
+- **Smart Handle hold enforcement:** active holds (`off_tonal_step`, `step_load_hold`, `expected_accessory` mismatch) block engaging from OFF but never block turning weight OFF.
 
-## Standalone Boot Persistence (Rooted Slot Only)
+## Slot-Aware Standalone Boot
 
-Copy `scripts/99-swonal-tonal2.sh` to `/data/adb/service.d/99-swonal-tonal2.sh` (`chmod 0755`) on a Magisk-rooted slot (e.g. slot `a`). Switching back to an unpatched stock slot (`b`) ignores `/data/adb/service.d/` completely and boots Stock Tonal normally.
+`BootReceiver` listens for `BOOT_COMPLETED` and starts `McbBridgeService` + `com.swonal.kiosk` **only** when `ro.boot.slot_suffix` matches the configured Swonal slot (default `_a`). Booting into the untouched Stock fallback slot leaves Stock Tonal completely untouched.
+
+If your rooted Swonal slot is `_b` instead of `_a`, configure the target slot once after install:
+```sh
+adb shell am start-foreground-service -n com.swonal.mcbbridge/.McbBridgeService --es configure_swonal_slot _b
+```
+
+## Build & Test
+
+```sh
+cd packages/tonal2-mcb-bridge
+./gradlew :app:testDebugUnitTest :app:assembleRelease --console=plain
+```

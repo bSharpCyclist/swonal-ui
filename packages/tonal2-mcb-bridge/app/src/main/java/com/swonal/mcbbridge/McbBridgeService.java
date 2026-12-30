@@ -1,0 +1,394 @@
+package com.swonal.mcbbridge;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.os.Binder;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.Parcel;
+import android.os.RemoteException;
+import android.os.SystemClock;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Android Foreground Service that binds to Tonal 2's preinstalled
+ * {@code com.riptlabs.mcb.service/com.riptlabs.common.mcb.RiptMcbService} over Binder IPC and
+ * exposes the loopback-only ({@code 127.0.0.1:8765}) Swonal daemon protocol via
+ * {@link McbBridgeCore} and {@link LocalWsServer}.
+ */
+public class McbBridgeService extends Service {
+    private static final String TAG = "SwonalMcbBridge";
+    private static final String CHANNEL_ID = "swonal_mcb_bridge";
+    public static final String EXTRA_LAUNCH_KIOSK = "launch_kiosk";
+    public static final String EXTRA_CONFIGURE_SWONAL_SLOT = "configure_swonal_slot";
+
+    private static final String MCB_PKG = "com.riptlabs.mcb.service";
+    private static final String MCB_CLS = "com.riptlabs.common.mcb.RiptMcbService";
+    private static final String DESC_SERVICE = "com.riptlabs.common.mcb.IRiptMcbService";
+    private static final String DESC_LISTENER = "com.riptlabs.common.mcb.IRiptMcbServiceListener";
+
+    // Verified from MCBServiceElite classes.dex Stub static fields:
+    private static final int TX_GET_STATE = 2;
+    private static final int TX_MESSAGE_SEND = 3;
+    private static final int TX_ADD_LISTENER = 4;
+    private static final int TX_REMOVE_LISTENER = 5;
+    private static final int TX_ADD_LISTENER_WITH_NAME = 7;
+
+    private static final int CB_ON_STATUS_CHANGED = 1;
+    private static final int CB_ON_MESSAGE_RECV = 2;
+
+    private static final long REBIND_RETRY_MS = 3000L;
+
+    private volatile IBinder mcbBinder = null;
+    private final AtomicBoolean bound = new AtomicBoolean(false);
+    private volatile boolean destroyed = false;
+
+    private final ExecutorService cmdExecutor = Executors.newSingleThreadExecutor();
+    private ScheduledExecutorService watchdogTimer;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private McbBridgeCore core;
+    private LocalWsServer wsServer;
+
+    private final BridgeLogger logger = new BridgeLogger() {
+        @Override
+        public void info(String message) {
+            Log.i(TAG, message);
+        }
+
+        @Override
+        public void warn(String message) {
+            Log.w(TAG, message);
+        }
+
+        @Override
+        public void error(String message, Throwable error) {
+            if (error != null) Log.e(TAG, message, error);
+            else Log.e(TAG, message);
+        }
+    };
+
+    private final Binder listenerBinder = new Binder() {
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+            if (code == INTERFACE_TRANSACTION) {
+                reply.writeString(DESC_LISTENER);
+                return true;
+            }
+            if (code == CB_ON_STATUS_CHANGED) {
+                data.enforceInterface(DESC_LISTENER);
+                int status = data.readInt();
+                if (core != null) core.setLastStatus(status);
+                Log.i(TAG, "MCB onStatusChanged: " + status);
+                reply.writeNoException();
+                return true;
+            }
+            if (code == CB_ON_MESSAGE_RECV) {
+                data.enforceInterface(DESC_LISTENER);
+                String jsonStr = data.readString();
+                reply.writeNoException();
+                if (core != null) core.handleMcbMessage(jsonStr);
+                return true;
+            }
+            return super.onTransact(code, data, reply, flags);
+        }
+    };
+
+    private final ServiceConnection serviceConn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            mcbBinder = service;
+            bound.set(true);
+            if (core != null) core.setLastBindError("");
+            Log.i(TAG, "Bound to RiptMcbService");
+            try {
+                int st = callGetState(service);
+                if (core != null) core.setMcbState(st);
+                Log.i(TAG, "RiptMcbService.getState() = " + st);
+                callAddListener(service);
+                Log.i(TAG, "Registered IRiptMcbServiceListener");
+            } catch (Throwable t) {
+                if (core != null) core.setLastBindError(t.toString());
+                Log.e(TAG, "Error registering listener: " + t, t);
+            }
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            bound.set(false);
+            mcbBinder = null;
+            if (core != null) core.onTransportDisconnected();
+            scheduleRebind();
+        }
+    };
+
+    private final Runnable rebindRunnable = () -> {
+        if (!destroyed && !bound.get()) {
+            bindMcbService();
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        startAsForeground();
+
+        McbBridgeCore.Transport transport = new McbBridgeCore.Transport() {
+            @Override
+            public boolean isBound() {
+                return bound.get() && mcbBinder != null;
+            }
+
+            @Override
+            public boolean sendJson(String jsonPayload) throws Exception {
+                return callMessageSend(jsonPayload);
+            }
+        };
+
+        McbBridgeCore.Clock clock = new McbBridgeCore.Clock() {
+            @Override
+            public long elapsedRealtimeMs() {
+                return SystemClock.elapsedRealtime();
+            }
+
+            @Override
+            public long epochMillis() {
+                return System.currentTimeMillis();
+            }
+
+            @Override
+            public void sleepMs(long ms) throws InterruptedException {
+                Thread.sleep(ms);
+            }
+        };
+
+        core = new McbBridgeCore(transport, clock, null, logger);
+        wsServer = new LocalWsServer(core, LocalWsServer.DEFAULT_PORT, logger);
+        core.setEvents(new McbBridgeCore.Events() {
+            @Override
+            public void onTelemetryUpdated(boolean force) {
+                if (wsServer != null) wsServer.broadcastTelemetry(force);
+            }
+
+            @Override
+            public void onHandleEvent(String action, JSONObject body) {
+                if (wsServer != null) wsServer.broadcastHandleEvent(action, body);
+            }
+
+            @Override
+            public void onSafetyEvent(String reason, String source, String message) {
+                if (wsServer != null) wsServer.broadcastSafetyEvent(reason, source, message);
+            }
+
+            @Override
+            public int activeClientCount() {
+                return wsServer == null ? 0 : wsServer.clientCount();
+            }
+
+            @Override
+            public void scheduleAsyncSafetyDisengage(String reason, String message) {
+                cmdExecutor.submit(() -> core.executeAsyncSafetyDisengage(reason, message));
+            }
+        });
+
+        wsServer.start();
+        bindMcbService();
+        startWatchdog();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.hasExtra(EXTRA_CONFIGURE_SWONAL_SLOT)) {
+            String slot = intent.getStringExtra(EXTRA_CONFIGURE_SWONAL_SLOT);
+            if (BootReceiver.saveConfiguredSlot(this, slot)) {
+                Log.i(TAG, "Saved configured Swonal boot slot: " + slot);
+            } else {
+                Log.w(TAG, "Ignored invalid configure_swonal_slot extra: " + slot);
+            }
+        }
+        if (!bound.get()) {
+            bindMcbService();
+        }
+        if (intent != null && intent.getBooleanExtra(EXTRA_LAUNCH_KIOSK, false)) {
+            mainHandler.postDelayed(() -> {
+                try {
+                    Intent kiosk = new Intent();
+                    kiosk.setComponent(new ComponentName("com.swonal.kiosk", "com.swonal.kiosk.ui.MainActivity"));
+                    kiosk.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                    startActivity(kiosk);
+                    Log.i(TAG, "Launched com.swonal.kiosk/.ui.MainActivity from McbBridgeService");
+                } catch (Throwable t) {
+                    Log.e(TAG, "Failed launching Swonal Kiosk: " + t, t);
+                }
+            }, 2000L);
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        destroyed = true;
+        mainHandler.removeCallbacksAndMessages(null);
+        try {
+            if (core != null && core.isWeightPossiblyOn()) {
+                core.sendRackCommand(true);
+            }
+        } catch (Throwable ignored) {}
+        if (watchdogTimer != null) watchdogTimer.shutdownNow();
+        cmdExecutor.shutdownNow();
+        try {
+            IBinder b = mcbBinder;
+            if (b != null) callRemoveListener(b);
+        } catch (Throwable ignored) {}
+        try {
+            unbindService(serviceConn);
+        } catch (Throwable ignored) {}
+        if (wsServer != null) wsServer.stop();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private void startAsForeground() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "Swonal MCB Bridge", NotificationManager.IMPORTANCE_LOW
+            );
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.createNotificationChannel(ch);
+            Notification n = new Notification.Builder(this, CHANNEL_ID)
+                    .setContentTitle("Swonal MCB Bridge (Tonal 2)")
+                    .setContentText("Loopback 127.0.0.1:8765 — safety watchdogs active")
+                    .setSmallIcon(android.R.drawable.stat_notify_sync)
+                    .build();
+            startForeground(101, n);
+        }
+    }
+
+    private void startWatchdog() {
+        watchdogTimer = Executors.newSingleThreadScheduledExecutor();
+        watchdogTimer.scheduleAtFixedRate(() -> {
+            if (core != null) core.runSafetyWatchdogTick();
+        }, 200, 100, TimeUnit.MILLISECONDS);
+    }
+
+    private void scheduleRebind() {
+        if (destroyed) return;
+        mainHandler.removeCallbacks(rebindRunnable);
+        mainHandler.postDelayed(rebindRunnable, REBIND_RETRY_MS);
+    }
+
+    private void bindMcbService() {
+        try {
+            Intent intent = new Intent();
+            intent.setComponent(new ComponentName(MCB_PKG, MCB_CLS));
+            boolean ok = bindService(intent, serviceConn, Context.BIND_AUTO_CREATE);
+            Log.i(TAG, "bindService(RiptMcbService) returned " + ok);
+            if (!ok) {
+                if (core != null) core.setLastBindError("bindService returned false");
+                scheduleRebind();
+            }
+        } catch (Throwable t) {
+            if (core != null) core.setLastBindError(t.toString());
+            Log.e(TAG, "bindService threw: " + t, t);
+            scheduleRebind();
+        }
+    }
+
+    private int callGetState(IBinder service) throws RemoteException {
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(DESC_SERVICE);
+            service.transact(TX_GET_STATE, data, reply, 0);
+            reply.readException();
+            return reply.readInt();
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private boolean callMessageSend(String jsonStr) throws RemoteException {
+        IBinder svc = mcbBinder;
+        if (svc == null || !bound.get()) {
+            throw new RemoteException("RiptMcbService not bound");
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(DESC_SERVICE);
+            data.writeString(jsonStr);
+            svc.transact(TX_MESSAGE_SEND, data, reply, 0);
+            reply.readException();
+            return reply.readInt() != 0;
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private void callAddListener(IBinder service) throws RemoteException {
+        try {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESC_SERVICE);
+                data.writeStrongBinder(listenerBinder);
+                data.writeString("SwonalMcbBridge");
+                service.transact(TX_ADD_LISTENER_WITH_NAME, data, reply, 0);
+                reply.readException();
+                return;
+            } finally {
+                reply.recycle();
+                data.recycle();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "addServiceListenerWithName failed, falling back: " + t);
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(DESC_SERVICE);
+            data.writeStrongBinder(listenerBinder);
+            service.transact(TX_ADD_LISTENER, data, reply, 0);
+            reply.readException();
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+
+    private void callRemoveListener(IBinder service) throws RemoteException {
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(DESC_SERVICE);
+            data.writeStrongBinder(listenerBinder);
+            service.transact(TX_REMOVE_LISTENER, data, reply, 0);
+            reply.readException();
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
+    }
+}

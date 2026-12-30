@@ -1,0 +1,291 @@
+package com.swonal.mcbbridge;
+
+import org.json.JSONObject;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class LocalWsServerTest {
+    private McbBridgeCore core;
+    private LocalWsServer server;
+    private final AtomicBoolean autoConfirmRack = new AtomicBoolean(true);
+    private final AtomicReference<String> lastDisengageReason = new AtomicReference<>();
+    private volatile CountDownLatch disengageLatch = new CountDownLatch(1);
+
+    @BeforeEach
+    void setUp() throws Exception {
+        McbBridgeCore.Transport transport = new McbBridgeCore.Transport() {
+            @Override
+            public boolean isBound() {
+                return true;
+            }
+
+            @Override
+            public boolean sendJson(String jsonPayload) {
+                try {
+                    JSONObject msg = new JSONObject(jsonPayload);
+                    if (msg.optInt("msgtype") == McbBridgeCore.MSG_RACK
+                            && msg.getJSONObject("body").optInt("rack_en") == 1
+                            && autoConfirmRack.get()) {
+                        Thread t = new Thread(() -> {
+                            for (int i = 0; i < 3; i++) {
+                                core.handleMcbMessage("{\"msgtype\":4132,\"body\":{\"is_racked\":true}}");
+                                try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+                            }
+                        });
+                        t.setDaemon(true);
+                        t.start();
+                    }
+                } catch (Exception ignored) {}
+                return true;
+            }
+        };
+
+        McbBridgeCore.Clock clock = new McbBridgeCore.Clock() {
+            @Override
+            public long elapsedRealtimeMs() {
+                return System.nanoTime() / 1_000_000L;
+            }
+
+            @Override
+            public long epochMillis() {
+                return System.currentTimeMillis();
+            }
+
+            @Override
+            public void sleepMs(long ms) throws InterruptedException {
+                Thread.sleep(ms);
+            }
+        };
+
+        core = new McbBridgeCore(transport, clock, null, BridgeLogger.NOOP);
+        server = new LocalWsServer(core, 0, BridgeLogger.NOOP);
+        core.setEvents(new McbBridgeCore.Events() {
+            @Override
+            public void onTelemetryUpdated(boolean force) {
+                server.broadcastTelemetry(force);
+            }
+
+            @Override
+            public void onHandleEvent(String action, JSONObject body) {
+                server.broadcastHandleEvent(action, body);
+            }
+
+            @Override
+            public void onSafetyEvent(String reason, String source, String message) {
+                server.broadcastSafetyEvent(reason, source, message);
+            }
+
+            @Override
+            public int activeClientCount() {
+                return server.clientCount();
+            }
+
+            @Override
+            public void scheduleAsyncSafetyDisengage(String reason, String message) {
+                lastDisengageReason.set(reason);
+                disengageLatch.countDown();
+                Thread t = new Thread(() -> core.executeAsyncSafetyDisengage(reason, message));
+                t.setDaemon(true);
+                t.start();
+            }
+        });
+
+        core.handleMcbMessage("{\"msgtype\":4132,\"body\":{\"is_racked\":true}}");
+        server.start();
+        assertTrue(server.awaitBound(3000), "Server failed to bind loopback port");
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (server != null) server.stop();
+    }
+
+    @Test
+    void rfc6455WebSocketAcceptMatchesStandardTestVector() throws Exception {
+        // RFC 6455 Section 1.3 canonical test vector
+        assertEquals(
+                "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+                LocalWsServer.computeWsAccept("dGhlIHNhbXBsZSBub25jZQ==")
+        );
+    }
+
+    @Test
+    void httpHealthAndMotorRecoveryEndpointsWorkOverLoopback() throws Exception {
+        HttpResult health = http("GET", "/health", null);
+        assertEquals(200, health.code);
+        assertEquals("tonal2", new JSONObject(health.body).getString("machine_model"));
+
+        HttpResult disable = http("POST", "/api/motor/disable", "{}");
+        assertEquals(200, disable.code);
+        assertEquals("ok", new JSONObject(disable.body).getString("status"));
+
+        HttpResult clearFault = http("POST", "/api/motor/clear-fault", "{}");
+        assertEquals(200, clearFault.code);
+
+        HttpResult customMode = http("POST", "/api/mode/custom", "{}");
+        assertEquals(200, customMode.code);
+
+        HttpResult emergencyFallback = http("POST", "/api/mock/ble-event", "{\"action\":\"emergency_stop\"}");
+        assertEquals(200, emergencyFallback.code);
+
+        HttpResult badMock = http("POST", "/api/mock/ble-event", "{\"action\":\"simulate_rep\"}");
+        assertEquals(400, badMock.code);
+    }
+
+    @Test
+    void webSocketHandshakeCommandsAndDisconnectSafetyDisengage() throws Exception {
+        try (Socket sock = new Socket("127.0.0.1", server.getBoundPort())) {
+            sock.setSoTimeout(3000);
+            OutputStream out = sock.getOutputStream();
+            InputStream in = sock.getInputStream();
+
+            String handshake = "GET /ws HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + server.getBoundPort() + "\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    + "Sec-WebSocket-Version: 13\r\n\r\n";
+            out.write(handshake.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            String headers = readHttpHeaders(in);
+            assertTrue(headers.contains("101 Switching Protocols"));
+            assertTrue(headers.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+            // Initial telemetry frame on connect
+            JSONObject initial = new JSONObject(readWsTextFrame(in));
+            assertEquals("telemetry", initial.getString("type"));
+
+            // Ping -> Pong
+            sendMaskedTextFrame(out, "{\"type\":\"ping\"}");
+            JSONObject pong = readUntilType(in, "pong");
+            assertEquals("pong", pong.getString("type"));
+
+            // set_weight with require_disengaged -> load_applied ack with matching request ID
+            sendMaskedTextFrame(
+                    out,
+                    "{\"type\":\"set_weight\",\"weight_lb\":45,\"profile\":\"chains\",\"modifier_pct\":10,\"require_disengaged\":true,\"request\":\"req-42\"}"
+            );
+            JSONObject ack = readUntilType(in, "load_applied");
+            assertEquals("set_weight", ack.getString("command"));
+            assertEquals("req-42", ack.getString("request"));
+
+            // expect_accessory -> accessory_expectation reply
+            sendMaskedTextFrame(out, "{\"type\":\"expect_accessory\",\"accessory\":\"BAR\",\"request\":\"acc-1\"}");
+            JSONObject accReply = readUntilType(in, "accessory_expectation");
+            assertEquals("BAR", accReply.getString("expected_accessory"));
+            assertTrue(accReply.getBoolean("button_engage_held"));
+            assertEquals("acc-1", accReply.getString("request"));
+
+            // Simulate engaged weight, then drop the sole WebSocket client -> must trigger WS_DISCONNECT disengage
+            disengageLatch = new CountDownLatch(1);
+            core.handleMcbMessage("{\"msgtype\":4132,\"body\":{\"is_racked\":false,\"total_weight_applied_lbs\":45.0}}");
+        }
+
+        assertTrue(disengageLatch.await(3, TimeUnit.SECONDS), "Expected WS_DISCONNECT safety disengage");
+        assertEquals("WS_DISCONNECT", lastDisengageReason.get());
+    }
+
+    private HttpResult http(String method, String path, String body) throws IOException {
+        URL url = new URL("http://127.0.0.1:" + server.getBoundPort() + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(2000);
+        conn.setReadTimeout(3000);
+        if (body != null) {
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+            }
+        }
+        int code = conn.getResponseCode();
+        InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        String respBody = stream == null ? "" : new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        return new HttpResult(code, respBody);
+    }
+
+    private static String readHttpHeaders(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1) {
+            baos.write(b);
+            String s = baos.toString(StandardCharsets.US_ASCII);
+            if (s.endsWith("\r\n\r\n")) return s;
+        }
+        return baos.toString(StandardCharsets.US_ASCII);
+    }
+
+    private static JSONObject readUntilType(InputStream in, String expectedType) throws Exception {
+        for (int i = 0; i < 15; i++) {
+            JSONObject obj = new JSONObject(readWsTextFrame(in));
+            if (expectedType.equals(obj.optString("type"))) return obj;
+        }
+        throw new AssertionError("Did not receive WS message of type " + expectedType);
+    }
+
+    private static String readWsTextFrame(InputStream in) throws IOException {
+        int b1 = in.read();
+        int b2 = in.read();
+        if (b1 < 0 || b2 < 0) throw new IOException("EOF reading WS frame");
+        int len = b2 & 0x7F;
+        if (len == 126) {
+            len = ((in.read() & 0xFF) << 8) | (in.read() & 0xFF);
+        }
+        byte[] data = new byte[len];
+        int off = 0;
+        while (off < len) {
+            int n = in.read(data, off, len - off);
+            if (n < 0) throw new IOException("EOF reading WS payload");
+            off += n;
+        }
+        return new String(data, StandardCharsets.UTF_8);
+    }
+
+    private static void sendMaskedTextFrame(OutputStream out, String text) throws IOException {
+        byte[] payload = text.getBytes(StandardCharsets.UTF_8);
+        byte[] mask = new byte[]{0x12, 0x34, 0x56, 0x78};
+        out.write(0x81);
+        if (payload.length < 126) {
+            out.write(0x80 | payload.length);
+        } else {
+            out.write(0x80 | 126);
+            out.write((payload.length >> 8) & 0xFF);
+            out.write(payload.length & 0xFF);
+        }
+        out.write(mask);
+        for (int i = 0; i < payload.length; i++) {
+            out.write(payload[i] ^ mask[i & 3]);
+        }
+        out.flush();
+    }
+
+    private static class HttpResult {
+        final int code;
+        final String body;
+
+        HttpResult(int code, String body) {
+            this.code = code;
+            this.body = body;
+        }
+    }
+}
