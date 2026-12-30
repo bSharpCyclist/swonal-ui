@@ -20,6 +20,15 @@ Binding directly to Tonal's running `RiptMcbService` provides:
 - **`BAR` tilt cutout:** disengages automatically if `|left - right| >= 35 cm` continuously for `>= 250 ms` while `accessory == "BAR"` and engaged.
 - **Smart Handle hold enforcement:** active holds (`off_tonal_step`, `step_load_hold`, `expected_accessory` mismatch) block engaging from OFF but never block turning weight OFF.
 
+## Native Tonal 2 Sleep & Fan Standby (Zero Runtime Root)
+
+`SleepAdminReceiver` is a least-privilege (`force-lock` only) `DeviceAdminReceiver` that enables the loopback `POST /api/power/sleep` endpoint to confirm `WEIGHT OFF` via fresh board telemetry and then put the display into real Android `SCREEN_OFF`. Unlike Tonal 1 (where `SCREEN_OFF` cuts 5V USB power to `/dev/ttyACM0`), Tonal 2's internal SPI link stays active and `MCBServiceElite` catches `ACTION_SCREEN_OFF` to spin down the fans.
+
+Activate once after install (does not alter Stock Tonal's Device Owner):
+```sh
+adb shell "su -c 'dpm set-active-admin com.swonal.mcbbridge/.SleepAdminReceiver'"
+```
+
 ## Slot-Aware Standalone Boot
 
 `BootReceiver` listens for `BOOT_COMPLETED` and starts `McbBridgeService` + `com.swonal.kiosk` **only** when `ro.boot.slot_suffix` matches the configured Swonal slot (default `_a`). Booting into the untouched Stock fallback slot leaves Stock Tonal completely untouched.

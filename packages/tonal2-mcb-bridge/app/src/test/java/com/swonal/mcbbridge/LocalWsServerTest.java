@@ -147,6 +147,36 @@ class LocalWsServerTest {
 
         HttpResult badMock = http("POST", "/api/mock/ble-event", "{\"action\":\"simulate_rep\"}");
         assertEquals(400, badMock.code);
+
+        // Native sleep: 501 when admin not active, 200 when active + board confirms WEIGHT OFF, 503 when unconfirmed
+        HttpResult sleepUnavailable = http("POST", "/api/power/sleep", "{}");
+        assertEquals(501, sleepUnavailable.code);
+
+        AtomicBoolean sleepCalled = new AtomicBoolean(false);
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() {
+                return true;
+            }
+
+            @Override
+            public boolean sleepNow() {
+                sleepCalled.set(true);
+                return true;
+            }
+        });
+        assertTrue(new JSONObject(http("GET", "/health", null).body).getBoolean("supports_native_sleep"));
+
+        HttpResult sleepOk = http("POST", "/api/power/sleep", "{}");
+        assertEquals(200, sleepOk.code);
+        assertTrue(sleepCalled.get());
+
+        sleepCalled.set(false);
+        autoConfirmRack.set(false);
+        HttpResult sleepUnconfirmed = http("POST", "/api/power/sleep", "{}");
+        assertEquals(503, sleepUnconfirmed.code);
+        assertTrue(!sleepCalled.get());
+        autoConfirmRack.set(true);
     }
 
     @Test

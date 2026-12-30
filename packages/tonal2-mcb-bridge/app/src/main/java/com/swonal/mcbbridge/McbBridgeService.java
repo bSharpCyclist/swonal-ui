@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -179,6 +180,29 @@ public class McbBridgeService extends Service {
         };
 
         core = new McbBridgeCore(transport, clock, null, logger);
+        final ComponentName sleepAdminComponent = new ComponentName(this, SleepAdminReceiver.class);
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() {
+                DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
+                return dpm != null && dpm.isAdminActive(sleepAdminComponent);
+            }
+
+            @Override
+            public boolean sleepNow() {
+                DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(Context.DEVICE_POLICY_SERVICE);
+                if (dpm == null || !dpm.isAdminActive(sleepAdminComponent)) {
+                    return false;
+                }
+                try {
+                    dpm.lockNow();
+                    return true;
+                } catch (SecurityException se) {
+                    Log.w(TAG, "DevicePolicyManager.lockNow() denied: " + se.getMessage());
+                    return false;
+                }
+            }
+        });
         wsServer = new LocalWsServer(core, LocalWsServer.DEFAULT_PORT, logger);
         core.setEvents(new McbBridgeCore.Events() {
             @Override

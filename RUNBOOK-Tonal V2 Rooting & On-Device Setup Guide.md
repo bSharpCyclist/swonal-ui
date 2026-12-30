@@ -477,8 +477,9 @@ cd packages/tonal2-mcb-bridge
 adb install -r packages/tonal2-mcb-bridge/app/build/outputs/apk/release/app-release.apk
 adb install -r swonal-kiosk.apk
 
-# 2. Allow the bridge to launch Swonal Kiosk from boot on Android 10 and exempt both from Doze
+# 2. Allow the bridge to launch Swonal Kiosk from boot on Android 10, enable native fan-off sleep, and exempt both from Doze
 adb shell "su -c 'appops set com.swonal.mcbbridge SYSTEM_ALERT_WINDOW allow'"
+adb shell "su -c 'dpm set-active-admin com.swonal.mcbbridge/.SleepAdminReceiver'"
 adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.mcbbridge'"
 adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.kiosk'"
 

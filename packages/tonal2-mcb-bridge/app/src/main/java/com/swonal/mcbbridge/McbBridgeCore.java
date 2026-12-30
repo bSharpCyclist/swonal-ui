@@ -76,10 +76,28 @@ public class McbBridgeCore {
         void scheduleAsyncSafetyDisengage(String reason, String message);
     }
 
+    public interface SleepController {
+        boolean isNativeSleepAvailable();
+        boolean sleepNow();
+
+        SleepController UNSUPPORTED = new SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() {
+                return false;
+            }
+
+            @Override
+            public boolean sleepNow() {
+                return false;
+            }
+        };
+    }
+
     private final Transport transport;
     private final Clock clock;
     private final BridgeLogger log;
     private volatile Events events;
+    private volatile SleepController sleepController = SleepController.UNSUPPORTED;
 
     private final Object cmdLock = new Object();
     private final AtomicInteger mcbState = new AtomicInteger(-1);
@@ -147,6 +165,40 @@ public class McbBridgeCore {
 
     public void setEvents(Events events) {
         this.events = events;
+    }
+
+    public void setSleepController(SleepController sleepController) {
+        this.sleepController = sleepController != null ? sleepController : SleepController.UNSUPPORTED;
+    }
+
+    public boolean isNativeSleepAvailable() {
+        return sleepController.isNativeSleepAvailable();
+    }
+
+    /**
+     * Puts the Tonal 2 display into real Android {@code SCREEN_OFF} so {@code MCBServiceElite}
+     * spins down the fans, ONLY after confirming via fresh board telemetry that weight is OFF.
+     *
+     * @return {@code null} on success, or a human-readable refusal/error message.
+     */
+    public String requestNativeSleep() {
+        SleepController sc = sleepController;
+        if (!sc.isNativeSleepAvailable()) {
+            return "Native sleep unavailable (SleepAdminReceiver device admin not active)";
+        }
+        if (!disableWeightConfirmed("HTTP_POWER_SLEEP")) {
+            return "Cannot sleep: WEIGHT OFF not confirmed by board telemetry";
+        }
+        try {
+            if (!sc.sleepNow()) {
+                return "Failed to enter native sleep";
+            }
+            log.info("Entered native SCREEN_OFF sleep after telemetry-confirmed WEIGHT OFF");
+            return null;
+        } catch (Throwable t) {
+            log.error("Native sleep threw: " + t, t);
+            return "Native sleep error: " + t.getMessage();
+        }
     }
 
     public void setMcbState(int state) {
@@ -735,6 +787,7 @@ public class McbBridgeCore {
                     .put("echoed_control_mode", echoedControlMode));
             h.put("composite_modes", true);
             h.put("load_acks", true);
+            h.put("supports_native_sleep", isNativeSleepAvailable());
             h.put("mcb_bound", transport.isBound());
             h.put("mcb_messages", totalMessages.get());
             return h.toString();

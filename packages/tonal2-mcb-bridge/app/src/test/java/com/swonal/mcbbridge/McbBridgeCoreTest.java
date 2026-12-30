@@ -289,6 +289,51 @@ class McbBridgeCoreTest {
     }
 
     @Test
+    void nativeSleepRequiresActiveAdminAndConfirmedWeightOff() throws Exception {
+        // Default SleepController.UNSUPPORTED -> unavailable
+        assertFalse(core.isNativeSleepAvailable());
+        assertFalse(new JSONObject(core.buildHealthJson()).getBoolean("supports_native_sleep"));
+        assertNotNull(core.requestNativeSleep());
+
+        AtomicBoolean adminActive = new AtomicBoolean(true);
+        AtomicInteger sleepCalls = new AtomicInteger(0);
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() {
+                return adminActive.get();
+            }
+
+            @Override
+            public boolean sleepNow() {
+                sleepCalls.incrementAndGet();
+                return true;
+            }
+        });
+        assertTrue(core.isNativeSleepAvailable());
+        assertTrue(new JSONObject(core.buildHealthJson()).getBoolean("supports_native_sleep"));
+
+        // Engage weight and fail to confirm WEIGHT OFF -> MUST refuse sleep and never call sleepNow()
+        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        clock.onSleep = () -> clock.advance(250L);
+        assertNotNull(core.requestNativeSleep());
+        assertEquals(0, sleepCalls.get(), "Must never sleep when WEIGHT OFF is not confirmed");
+        assertEquals("FAULT", core.motorState);
+        assertTrue(core.weightEnabled);
+
+        // Once 3 fresh post-command racked frames confirm WEIGHT OFF -> sleepNow() runs once
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        assertNull(core.requestNativeSleep());
+        assertEquals(1, sleepCalls.get());
+        assertFalse(core.weightEnabled);
+    }
+
+    @Test
     void bootReceiverSlotMatchingOnlyStartsOnExactConfiguredSlot() {
         assertTrue(BootReceiver.shouldStartForSlot("_a", "_a"));
         assertTrue(BootReceiver.shouldStartForSlot("_b", "_b"));

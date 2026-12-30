@@ -252,6 +252,23 @@ public class LocalWsServer {
                         .put("weight_enabled", core.weightEnabled)
                         .put("state", core.motorState)
                         .toString();
+            } else if ("/api/power/sleep".equals(path) && "POST".equalsIgnoreCase(method)) {
+                if (!core.isNativeSleepAvailable()) {
+                    code = 501;
+                    body = new JSONObject()
+                            .put("status", "error")
+                            .put("detail", "Native sleep unavailable (SleepAdminReceiver device admin not active)")
+                            .toString();
+                } else {
+                    String err = core.requestNativeSleep();
+                    code = (err == null) ? 200 : 503;
+                    JSONObject resp = new JSONObject()
+                            .put("status", err == null ? "ok" : "error")
+                            .put("weight_enabled", core.weightEnabled)
+                            .put("state", core.motorState);
+                    if (err != null) resp.put("detail", err);
+                    body = resp.toString();
+                }
             } else if ("/api/mock/ble-event".equals(path) && "POST".equalsIgnoreCase(method)) {
                 String action = "";
                 try {
