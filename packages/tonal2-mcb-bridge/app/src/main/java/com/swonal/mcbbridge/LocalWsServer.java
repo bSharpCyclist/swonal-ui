@@ -316,6 +316,16 @@ public class LocalWsServer {
                     if (err != null) resp.put("detail", err);
                     body = resp.toString();
                 }
+            } else if ("/api/power/wake".equals(path) && "POST".equalsIgnoreCase(method)) {
+                String err = core.requestNativeWake("HTTP_POWER_WAKE");
+                code = (err == null) ? 200 : 503;
+                JSONObject resp = new JSONObject()
+                        .put("status", err == null ? "ok" : "error")
+                        .put("screen_interactive", core.isScreenInteractive())
+                        .put("weight_enabled", core.weightEnabled)
+                        .put("state", core.motorState);
+                if (err != null) resp.put("detail", err);
+                body = resp.toString();
             } else if ("/api/mock/ble-event".equals(path) && "POST".equalsIgnoreCase(method)) {
                 String action = "";
                 try {

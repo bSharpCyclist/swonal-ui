@@ -29,6 +29,8 @@ Activate once after install (does not alter Stock Tonal's Device Owner):
 adb shell "su -c 'dpm set-active-admin com.swonal.mcbbridge/.SleepAdminReceiver'"
 ```
 
+Wake-from-sleep: while the display is in `SCREEN_OFF`, `McbBridgeService` wakes the screen automatically on Smart Handle/Bar button press (`0x2003`), arm height/rotation/angle changes (`0x1020`/`0x1021`/`0x1025`, ignoring unchanged 30s heartbeats), cable pulls (`>= 5 cm` or `>= 15 cm/s`), or loopback `POST /api/power/wake`. Weight engagement is refused while the display is off; pressing a Smart Handle button to wake keeps weight OFF (sending a safety disengage if firmware engaged).
+
 ## Slot-Aware Standalone Boot
 
 `BootReceiver` listens for `BOOT_COMPLETED` and starts `McbBridgeService` + `com.swonal.kiosk` **only** when `ro.boot.slot_suffix` matches the configured Swonal slot (default `_a`). Booting into the untouched Stock fallback slot leaves Stock Tonal completely untouched.

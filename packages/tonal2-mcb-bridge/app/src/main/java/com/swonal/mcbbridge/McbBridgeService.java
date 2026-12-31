@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
+import android.os.PowerManager;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.util.Log;
@@ -225,6 +226,35 @@ public class McbBridgeService extends Service {
                     return true;
                 } catch (SecurityException se) {
                     Log.w(TAG, "DevicePolicyManager.lockNow() denied: " + se.getMessage());
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean isScreenInteractive() {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                return pm == null || pm.isInteractive();
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean wakeScreen(String reason) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm == null) {
+                    return false;
+                }
+                try {
+                    PowerManager.WakeLock wl = pm.newWakeLock(
+                            PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                                    | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                                    | PowerManager.ON_AFTER_RELEASE,
+                            "SwonalMcbBridge:WakeScreen"
+                    );
+                    wl.setReferenceCounted(false);
+                    wl.acquire(1500L);
+                    return true;
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed to wake screen (" + reason + "): " + t.getMessage());
                     return false;
                 }
             }

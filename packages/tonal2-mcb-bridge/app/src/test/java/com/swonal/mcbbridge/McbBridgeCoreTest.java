@@ -1190,4 +1190,179 @@ class McbBridgeCoreTest {
             return bootId;
         }
     }
+
+    @Test
+    void bleButtonWhileScreenOffWakesAndRefusesEngage() {
+        AtomicBoolean interactive = new AtomicBoolean(false);
+        List<String> wakeReasons = new ArrayList<>();
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() { return true; }
+            @Override
+            public boolean sleepNow() { return true; }
+            @Override
+            public boolean isScreenInteractive() { return interactive.get(); }
+            @Override
+            public boolean wakeScreen(String reason) {
+                wakeReasons.add(reason);
+                return true;
+            }
+        });
+
+        clock.advance(2_000L);
+        core.handleMcbMessage("{\"msgtype\":8195,\"body\":{\"button_event\":1}}");
+
+        assertEquals(List.of("HANDLE_BUTTON"), wakeReasons);
+        assertEquals(List.of("SCREEN_OFF_WAKE"), events.scheduledDisengageReasons);
+        assertTrue(events.handleActions.isEmpty(), "Smart Handle press while screen is off must not emit engage toggle");
+        assertFalse(core.weightEnabled);
+    }
+
+    @Test
+    void uncommandedEngageWhileScreenOffWakesAndDisengages() {
+        AtomicBoolean interactive = new AtomicBoolean(false);
+        List<String> wakeReasons = new ArrayList<>();
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() { return true; }
+            @Override
+            public boolean sleepNow() { return true; }
+            @Override
+            public boolean isScreenInteractive() { return interactive.get(); }
+            @Override
+            public boolean wakeScreen(String reason) {
+                wakeReasons.add(reason);
+                return true;
+            }
+        });
+
+        clock.advance(2_000L);
+        sendMotorSample(false, 25.0, 25.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+
+        assertEquals(List.of("ENGAGED_WHILE_ASLEEP"), wakeReasons);
+        assertEquals(List.of("SCREEN_OFF"), events.scheduledDisengageReasons);
+    }
+
+    @Test
+    void enableWeightRefusedWhileScreenOff() {
+        AtomicBoolean interactive = new AtomicBoolean(false);
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() { return true; }
+            @Override
+            public boolean sleepNow() { return true; }
+            @Override
+            public boolean isScreenInteractive() { return interactive.get(); }
+        });
+
+        String err = core.enableWeight();
+        assertNotNull(err);
+        assertTrue(err.toLowerCase(java.util.Locale.US).contains("display is off"));
+        assertTrue(
+                transport.sent.stream().noneMatch(s -> s.contains("\"rack_en\":0")),
+                "Must never send RACK(0) while display is off"
+        );
+    }
+
+    @Test
+    void bleButtonWeightOffStillAllowedWhileScreenOff() {
+        AtomicBoolean interactive = new AtomicBoolean(true);
+        List<String> wakeReasons = new ArrayList<>();
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() { return true; }
+            @Override
+            public boolean sleepNow() { return true; }
+            @Override
+            public boolean isScreenInteractive() { return interactive.get(); }
+            @Override
+            public boolean wakeScreen(String reason) {
+                wakeReasons.add(reason);
+                return true;
+            }
+        });
+
+        assertNull(core.enableWeight());
+        sendMotorSample(false, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+
+        // Screen turns off while weight is already engaged -> handle press must still turn WEIGHT OFF AND wake
+        interactive.set(false);
+        clock.advance(2_000L);
+        core.handleMcbMessage("{\"msgtype\":8195,\"body\":{\"button_event\":1}}");
+
+        assertEquals(List.of("HANDLE_WEIGHT_OFF"), wakeReasons);
+        assertEquals(List.of("toggle_weight"), events.handleActions);
+    }
+
+    @Test
+    void armChangeWhileScreenOffWakesButUnchangedHeartbeatDoesNot() {
+        AtomicBoolean interactive = new AtomicBoolean(false);
+        List<String> wakeReasons = new ArrayList<>();
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() { return true; }
+            @Override
+            public boolean sleepNow() { return true; }
+            @Override
+            public boolean isScreenInteractive() { return interactive.get(); }
+            @Override
+            public boolean wakeScreen(String reason) {
+                wakeReasons.add(reason);
+                return true;
+            }
+        });
+
+        // Initial baseline frames while screen is off must not wake
+        core.handleMcbMessage("{\"msgtype\":4128,\"body\":{\"left_cart_position\":3,\"right_cart_position\":3}}");
+        core.handleMcbMessage("{\"msgtype\":4129,\"body\":{\"left_position\":2,\"right_position\":2,\"left_unlocked\":false,\"right_unlocked\":false}}");
+        core.handleMcbMessage("{\"msgtype\":4133,\"body\":{\"side\":0,\"position\":1}}");
+        // Unchanged 30s heartbeat frames must not wake
+        core.handleMcbMessage("{\"msgtype\":4128,\"body\":{\"left_cart_position\":3,\"right_cart_position\":3}}");
+        core.handleMcbMessage("{\"msgtype\":4129,\"body\":{\"left_position\":2,\"right_position\":2,\"left_unlocked\":false,\"right_unlocked\":false}}");
+        core.handleMcbMessage("{\"msgtype\":4133,\"body\":{\"side\":0,\"position\":1}}");
+        assertTrue(wakeReasons.isEmpty(), "Unchanged arm heartbeats must not wake display");
+
+        // Height change wakes
+        clock.advance(2_000L);
+        core.handleMcbMessage("{\"msgtype\":4128,\"body\":{\"left_cart_position\":4,\"right_cart_position\":3}}");
+        // Rotation unlock wakes
+        clock.advance(2_000L);
+        core.handleMcbMessage("{\"msgtype\":4129,\"body\":{\"left_position\":2,\"right_position\":2,\"left_unlocked\":true,\"right_unlocked\":false}}");
+        // Angle change wakes
+        clock.advance(2_000L);
+        core.handleMcbMessage("{\"msgtype\":4133,\"body\":{\"side\":0,\"position\":2}}");
+
+        assertEquals(List.of("ARM_HEIGHT_MOVED", "ARM_ROTATION_MOVED", "ARM_ANGLE_MOVED"), wakeReasons);
+    }
+
+    @Test
+    void cablePullWhileScreenOffWakesButSmallJitterDoesNot() {
+        AtomicBoolean interactive = new AtomicBoolean(false);
+        List<String> wakeReasons = new ArrayList<>();
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() { return true; }
+            @Override
+            public boolean sleepNow() { return true; }
+            @Override
+            public boolean isScreenInteractive() { return interactive.get(); }
+            @Override
+            public boolean wakeScreen(String reason) {
+                wakeReasons.add(reason);
+                return true;
+            }
+        });
+
+        // Baseline sample at 0 in
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+        // Small jitter (~0.5 in = 1.27 cm < 5 cm) must not wake
+        clock.advance(100L);
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0);
+        assertTrue(wakeReasons.isEmpty(), "Small cable jitter must not wake display");
+
+        // Deliberate pull (3.0 in = 7.62 cm >= 5 cm) wakes
+        clock.advance(2_000L);
+        sendMotorSample(true, 0.0, 0.0, 0.0, 3.0, 0.0, 2.0, 0.0, 0);
+        assertEquals(List.of("CABLE_MOVED"), wakeReasons);
+    }
 }

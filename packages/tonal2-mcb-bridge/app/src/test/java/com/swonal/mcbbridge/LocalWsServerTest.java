@@ -210,6 +210,7 @@ class LocalWsServerTest {
                 "/api/motor/maintenance",
                 "/api/mode/custom",
                 "/api/power/sleep",
+                "/api/power/wake",
                 "/api/mock/ble-event"
         }) {
             String respHeaders = rawHttpPostWithOrigin(postPath, "{}", "https://evil.example");
@@ -219,6 +220,42 @@ class LocalWsServerTest {
             );
         }
         assertFalse(sleepCalled.get(), "Cross-origin POST /api/power/sleep must not invoke sleepNow()");
+    }
+
+    @Test
+    void postPowerWakeReturnsOkAndInvokesWakeScreen() throws Exception {
+        AtomicBoolean interactive = new AtomicBoolean(false);
+        AtomicBoolean wakeCalled = new AtomicBoolean(false);
+        core.setSleepController(new McbBridgeCore.SleepController() {
+            @Override
+            public boolean isNativeSleepAvailable() { return true; }
+            @Override
+            public boolean sleepNow() {
+                interactive.set(false);
+                return true;
+            }
+            @Override
+            public boolean isScreenInteractive() { return interactive.get(); }
+            @Override
+            public boolean wakeScreen(String reason) {
+                wakeCalled.set(true);
+                interactive.set(true);
+                return true;
+            }
+        });
+
+        assertFalse(new JSONObject(http("GET", "/health", null).body).getBoolean("screen_interactive"));
+        HttpResult wakeResp = http("POST", "/api/power/wake", "{}");
+        assertEquals(200, wakeResp.code);
+        assertTrue(wakeCalled.get());
+        assertTrue(new JSONObject(wakeResp.body).getBoolean("screen_interactive"));
+        assertTrue(new JSONObject(http("GET", "/health", null).body).getBoolean("screen_interactive"));
+
+        // Already awake returns 200 idempotently
+        wakeCalled.set(false);
+        HttpResult alreadyAwake = http("POST", "/api/power/wake", "{}");
+        assertEquals(200, alreadyAwake.code);
+        assertFalse(wakeCalled.get());
     }
 
     @Test

@@ -67,6 +67,9 @@ public class McbBridgeCore {
     public static final long UNCOMMANDED_LATCH_GRACE_MS = 500L;
     public static final long FAULT_RETRY_INTERVAL_MS = 2000L;
     public static final long MAINTENANCE_LOCK_KEEP_MS = 15L * 60L * 1000L;
+    public static final long WAKE_DEBOUNCE_MS = 1500L;
+    public static final double SLEEP_WAKE_CABLE_DELTA_CM = 5.0;
+    public static final double SLEEP_WAKE_CABLE_VEL_CM_S = 15.0;
 
     public static final String CODE_ENGAGED = "ENGAGED";
     public static final String CODE_LINK_LOST = "LINK_LOST";
@@ -146,6 +149,14 @@ public class McbBridgeCore {
     public interface SleepController {
         boolean isNativeSleepAvailable();
         boolean sleepNow();
+
+        default boolean isScreenInteractive() {
+            return true;
+        }
+
+        default boolean wakeScreen(String reason) {
+            return false;
+        }
 
         SleepController UNSUPPORTED = new SleepController() {
             @Override
@@ -277,6 +288,14 @@ public class McbBridgeCore {
     private volatile double lastActivityLeftCm = 0.0;
     private volatile double lastActivityRightCm = 0.0;
     private volatile long lastCableActivityElapsedMs = -1L;
+    private volatile long lastWakeElapsedMs = -WAKE_DEBOUNCE_MS - 1L;
+    private boolean hasSleepCableBaseline = false;
+    private double sleepCableBaselineLeftCm = 0.0;
+    private double sleepCableBaselineRightCm = 0.0;
+    private boolean hasCartPositionBaseline = false;
+    private boolean hasColRotationBaseline = false;
+    private boolean hasArmAngleLeftBaseline = false;
+    private boolean hasArmAngleRightBaseline = false;
 
     private final AtomicBoolean watchdogDisengageInFlight = new AtomicBoolean(false);
     private final AtomicBoolean disengageInFlight = new AtomicBoolean(false);
@@ -476,6 +495,10 @@ public class McbBridgeCore {
         if (!disableWeightConfirmed("HTTP_POWER_SLEEP")) {
             return "Cannot sleep: WEIGHT OFF not confirmed by board telemetry";
         }
+        synchronized (telemetryStateLock) {
+            hasSleepCableBaseline = false;
+        }
+        lastWakeElapsedMs = clock.elapsedRealtimeMs();
         try {
             if (!sc.sleepNow()) {
                 return "Failed to enter native sleep";
@@ -485,6 +508,55 @@ public class McbBridgeCore {
         } catch (Throwable t) {
             log.error("Native sleep threw: " + t, t);
             return "Native sleep error: " + t.getMessage();
+        }
+    }
+
+    public boolean isScreenInteractive() {
+        SleepController sc = sleepController;
+        return sc == null || sc.isScreenInteractive();
+    }
+
+    /**
+     * Wakes the display from {@code SCREEN_OFF} without engaging weight.
+     *
+     * @return {@code null} on success (or if already awake), or a human-readable error message.
+     */
+    public String requestNativeWake(String reason) {
+        SleepController sc = sleepController;
+        if (sc == null || sc.isScreenInteractive()) {
+            return null;
+        }
+        try {
+            if (!sc.wakeScreen(reason)) {
+                return "Failed to wake display";
+            }
+            lastWakeElapsedMs = clock.elapsedRealtimeMs();
+            log.info("Woke display from SCREEN_OFF (" + reason + ")");
+            return null;
+        } catch (Throwable t) {
+            log.error("Native wake threw: " + t, t);
+            return "Native wake error: " + t.getMessage();
+        }
+    }
+
+    private boolean maybeWakeFromSleep(long now, String reason) {
+        SleepController sc = sleepController;
+        if (sc == null || sc.isScreenInteractive()) {
+            return false;
+        }
+        if (now - lastWakeElapsedMs < WAKE_DEBOUNCE_MS) {
+            return false;
+        }
+        lastWakeElapsedMs = now;
+        try {
+            boolean woke = sc.wakeScreen(reason);
+            if (woke) {
+                log.info("Woke display from SCREEN_OFF (" + reason + ")");
+            }
+            return woke;
+        } catch (Throwable t) {
+            log.warn("wakeScreen(" + reason + ") failed: " + t.getMessage());
+            return false;
         }
     }
 
@@ -897,6 +969,9 @@ public class McbBridgeCore {
             if (offTonalStepHeld) {
                 return "Refused: off-Tonal step active";
             }
+            if (!isScreenInteractive()) {
+                return "Refused: display is off (wake screen before engaging weight)";
+            }
             try {
                 String profErr = sendCurrentProfileLocked();
                 if (profErr != null) return profErr;
@@ -1158,6 +1233,7 @@ public class McbBridgeCore {
                 int rc = body.optInt("rep_count", -1);
 
                 boolean shouldCheckUncommanded = false;
+                String cableWakeReason = null;
                 synchronized (telemetryStateLock) {
                     lastTelemetryElapsedMs.set(now);
                     long seq = telemetrySeq.incrementAndGet();
@@ -1214,9 +1290,29 @@ public class McbBridgeCore {
 
                     updateInactivityTracking(now, engaged && !inFaultOrDisengage);
 
+                    if (isScreenInteractive()) {
+                        hasSleepCableBaseline = false;
+                    } else if (!engaged) {
+                        if (!hasSleepCableBaseline) {
+                            sleepCableBaselineLeftCm = leftPosCm;
+                            sleepCableBaselineRightCm = rightPosCm;
+                            hasSleepCableBaseline = true;
+                        } else if (Math.abs(leftPosCm - sleepCableBaselineLeftCm) >= SLEEP_WAKE_CABLE_DELTA_CM
+                                || Math.abs(rightPosCm - sleepCableBaselineRightCm) >= SLEEP_WAKE_CABLE_DELTA_CM
+                                || Math.abs(leftVelCmS) >= SLEEP_WAKE_CABLE_VEL_CM_S
+                                || Math.abs(rightVelCmS) >= SLEEP_WAKE_CABLE_VEL_CM_S) {
+                            sleepCableBaselineLeftCm = leftPosCm;
+                            sleepCableBaselineRightCm = rightPosCm;
+                            cableWakeReason = "CABLE_MOVED";
+                        }
+                    }
+
                     if (rc >= 0) repCount = rc;
                 }
 
+                if (cableWakeReason != null) {
+                    maybeWakeFromSleep(now, cableWakeReason);
+                }
                 if (shouldCheckUncommanded) {
                     handleUncommandedBoardEngage(now);
                 }
@@ -1254,25 +1350,54 @@ public class McbBridgeCore {
                 }
 
             } else if (msgCode == MSG_CART_POSITION) {
+                int prevL = heightLeft;
+                int prevR = heightRight;
                 if (body.has("left_cart_position")) heightLeft = clampInt(body.optInt("left_cart_position", 4), 1, 14);
                 if (body.has("right_cart_position")) heightRight = clampInt(body.optInt("right_cart_position", 4), 1, 14);
+                boolean changed = hasCartPositionBaseline && (heightLeft != prevL || heightRight != prevR);
+                hasCartPositionBaseline = true;
+                if (changed && !isScreenInteractive()) {
+                    maybeWakeFromSleep(clock.elapsedRealtimeMs(), "ARM_HEIGHT_MOVED");
+                }
                 notifyTelemetry(true);
 
             } else if (msgCode == MSG_COL_ROTATION) {
                 // Live Tonal 2 capture confirmed left_position/right_position are already discrete notches (1..5)
+                int prevL = rotLeft;
+                int prevR = rotRight;
+                boolean prevLU = rotLeftUnlocked;
+                boolean prevRU = rotRightUnlocked;
                 if (body.has("left_position")) rotLeft = clampInt(body.optInt("left_position", 2), 1, 5);
                 if (body.has("right_position")) rotRight = clampInt(body.optInt("right_position", 2), 1, 5);
                 if (body.has("left_unlocked")) rotLeftUnlocked = body.optBoolean("left_unlocked", false);
                 if (body.has("right_unlocked")) rotRightUnlocked = body.optBoolean("right_unlocked", false);
+                boolean changed = hasColRotationBaseline
+                        && (rotLeft != prevL || rotRight != prevR
+                        || rotLeftUnlocked != prevLU || rotRightUnlocked != prevRU);
+                hasColRotationBaseline = true;
+                if (changed && !isScreenInteractive()) {
+                    maybeWakeFromSleep(clock.elapsedRealtimeMs(), "ARM_ROTATION_MOVED");
+                }
                 notifyTelemetry(true);
 
             } else if (msgCode == MSG_ARM_POSITION) {
                 // Live Tonal 2 capture confirmed {"position": 1/2, "side": 0/1}
                 int side = body.optInt("side", -1);
                 int pos = body.optInt("position", -1);
+                boolean changed = false;
                 if (pos >= 0) {
-                    if (side == 0) angleLeft = pos;
-                    else if (side == 1) angleRight = pos;
+                    if (side == 0) {
+                        changed = hasArmAngleLeftBaseline && angleLeft != pos;
+                        angleLeft = pos;
+                        hasArmAngleLeftBaseline = true;
+                    } else if (side == 1) {
+                        changed = hasArmAngleRightBaseline && angleRight != pos;
+                        angleRight = pos;
+                        hasArmAngleRightBaseline = true;
+                    }
+                }
+                if (changed && !isScreenInteractive()) {
+                    maybeWakeFromSleep(clock.elapsedRealtimeMs(), "ARM_ANGLE_MOVED");
                 }
                 notifyTelemetry(true);
 
@@ -1313,6 +1438,11 @@ public class McbBridgeCore {
         }
         if (offTonalStepHeld) {
             triggerAsyncSafetyDisengage("OFF_TONAL_STEP", "Board engaged during off-Tonal step");
+            return;
+        }
+        if (!isScreenInteractive()) {
+            maybeWakeFromSleep(now, "ENGAGED_WHILE_ASLEEP");
+            triggerAsyncSafetyDisengage("SCREEN_OFF", "Board engaged while display is off");
             return;
         }
         if (ev == null || ev.activeClientCount() == 0) {
@@ -1359,7 +1489,18 @@ public class McbBridgeCore {
         Events ev = events;
         // Weight was already legitimately engaged -> this press turns WEIGHT OFF; never held.
         if (commandedEngaged && isEngaged()) {
+            if (!isScreenInteractive()) {
+                maybeWakeFromSleep(now, "HANDLE_WEIGHT_OFF");
+            }
             if (ev != null) ev.onHandleEvent("toggle_weight", body);
+            return;
+        }
+
+        // Pressing a Smart Handle / Bar button while the display is off wakes the screen
+        // and explicitly disengages weight so Tahoe T3.0 firmware can never engage blindly.
+        if (!isScreenInteractive()) {
+            maybeWakeFromSleep(now, "HANDLE_BUTTON");
+            triggerAsyncSafetyDisengage("SCREEN_OFF_WAKE", "Woke display from SCREEN_OFF; weight kept OFF");
             return;
         }
 
@@ -1481,6 +1622,7 @@ public class McbBridgeCore {
             h.put("maintenance_locked", isMaintenanceLocked());
             h.put("profile_synced", profileSyncedToBoard);
             h.put("supports_native_sleep", isNativeSleepAvailable());
+            h.put("screen_interactive", isScreenInteractive());
             h.put("mcb_bound", transport.isBound());
             h.put("mcb_messages", totalMessages.get());
             return h.toString();
