@@ -12,6 +12,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -100,7 +101,7 @@ public class LocalWsServer {
         if (!force && (now - lastBroadcastMs) < 33) return;
         lastBroadcastMs = now;
         String payload = core.buildTelemetryJson();
-        for (WsClient c : clients) c.sendText(payload);
+        for (WsClient c : clients) c.sendText(payload, true);
     }
 
     public void broadcastHandleEvent(String action, JSONObject body) {
@@ -111,7 +112,7 @@ public class LocalWsServer {
             ev.put("action", action);
             ev.put("timestamp", core.currentEpochMillis() / 1000.0);
             String payload = ev.toString();
-            for (WsClient c : clients) c.sendText(payload);
+            for (WsClient c : clients) c.sendText(payload, false);
         } catch (Throwable ignored) {}
     }
 
@@ -125,7 +126,7 @@ public class LocalWsServer {
             ev.put("message", message);
             ev.put("timestamp", core.currentEpochMillis() / 1000.0);
             String payload = ev.toString();
-            for (WsClient c : clients) c.sendText(payload);
+            for (WsClient c : clients) c.sendText(payload, false);
         } catch (Throwable ignored) {}
     }
 
@@ -166,6 +167,7 @@ public class LocalWsServer {
 
             String wsKey = null;
             String upgrade = null;
+            String origin = null;
             int contentLength = 0;
             String line;
             while ((line = readAsciiLine(in)) != null && !line.isEmpty()) {
@@ -175,6 +177,7 @@ public class LocalWsServer {
                     String v = line.substring(colon + 1).trim();
                     if ("sec-websocket-key".equals(k)) wsKey = v;
                     else if ("upgrade".equals(k)) upgrade = v;
+                    else if ("origin".equals(k)) origin = v;
                     else if ("content-length".equals(k)) {
                         try {
                             contentLength = Math.max(0, Integer.parseInt(v));
@@ -184,6 +187,22 @@ public class LocalWsServer {
             }
 
             if ("websocket".equalsIgnoreCase(upgrade) && wsKey != null && "/ws".equals(path)) {
+                // Reject browser-originated cross-origin WebSocket handshakes (CSWSH defense).
+                // Native swonal-kiosk (OkHttp) does not send an Origin header.
+                if (origin != null && !origin.isEmpty()) {
+                    byte[] errBody = "{\"detail\":\"Cross-origin WebSocket connections are not permitted\"}"
+                            .getBytes(StandardCharsets.UTF_8);
+                    String forbidden = "HTTP/1.1 403 Forbidden\r\n"
+                            + "Content-Type: application/json\r\n"
+                            + "Content-Length: " + errBody.length + "\r\n"
+                            + "Connection: close\r\n\r\n";
+                    out.write(forbidden.getBytes(StandardCharsets.US_ASCII));
+                    out.write(errBody);
+                    out.flush();
+                    sock.close();
+                    log.warn("Rejected browser-originated /ws upgrade (Origin=" + origin + ")");
+                    return;
+                }
                 String accept = computeWsAccept(wsKey);
                 String resp = "HTTP/1.1 101 Switching Protocols\r\n"
                         + "Upgrade: websocket\r\n"
@@ -192,11 +211,12 @@ public class LocalWsServer {
                 out.write(resp.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
 
-                WsClient client = new WsClient(sock, out);
+                WsClient client = new WsClient(sock, out, () -> onClientClosed(null));
                 clients.add(client);
+                client.startWriter();
                 core.updateHeartbeat();
                 log.info("WS client connected (total=" + clients.size() + ")");
-                client.sendText(core.buildTelemetryJson());
+                client.sendText(core.buildTelemetryJson(), true);
                 try {
                     readWsLoop(in, client);
                 } finally {
@@ -483,46 +503,118 @@ public class LocalWsServer {
         return sb.toString();
     }
 
+    private void onClientClosed(WsClient ignored) {
+        // Closing sock unblocks readWsLoop(), whose finally block removes the client and
+        // triggers WS_DISCONNECT if it was the last client while weight is engaged.
+    }
+
+    private static class QueuedFrame {
+        final int opcode;
+        final byte[] data;
+        final boolean droppable;
+
+        QueuedFrame(int opcode, byte[] data, boolean droppable) {
+            this.opcode = opcode;
+            this.data = data;
+            this.droppable = droppable;
+        }
+    }
+
+    /**
+     * Non-blocking WebSocket client backed by a bounded queue and dedicated writer thread so a
+     * stalled peer can never block Binder telemetry callbacks or {@code cmdLock}.
+     */
     private static class WsClient {
+        private static final int MAX_OUTBOUND_QUEUE = 32;
+
         private final Socket sock;
         private final OutputStream out;
+        private final Runnable onStalledClose;
+        private final ArrayBlockingQueue<QueuedFrame> outQueue = new ArrayBlockingQueue<>(MAX_OUTBOUND_QUEUE);
+        private volatile Thread writerThread;
         volatile boolean closed = false;
 
-        WsClient(Socket sock, OutputStream out) {
+        WsClient(Socket sock, OutputStream out, Runnable onStalledClose) {
             this.sock = sock;
             this.out = out;
+            this.onStalledClose = onStalledClose;
         }
 
-        synchronized void sendText(String msg) {
-            sendFrame(0x1, msg.getBytes(StandardCharsets.UTF_8));
+        void startWriter() {
+            Thread t = new Thread(this::writeLoop, "McbWsWriter");
+            t.setDaemon(true);
+            writerThread = t;
+            t.start();
         }
 
-        synchronized void sendFrame(int opcode, byte[] data) {
+        void sendText(String msg) {
+            sendText(msg, false);
+        }
+
+        void sendText(String msg, boolean droppable) {
+            sendFrame(0x1, msg.getBytes(StandardCharsets.UTF_8), droppable);
+        }
+
+        void sendFrame(int opcode, byte[] data) {
+            sendFrame(opcode, data, false);
+        }
+
+        void sendFrame(int opcode, byte[] data, boolean droppable) {
             if (closed) return;
-            try {
-                out.write(0x80 | (opcode & 0x0F));
-                int len = data.length;
-                if (len < 126) {
-                    out.write(len);
-                } else if (len <= 65535) {
-                    out.write(126);
-                    out.write((len >> 8) & 0xFF);
-                    out.write(len & 0xFF);
-                } else {
-                    out.write(127);
-                    for (int i = 7; i >= 0; i--) {
-                        out.write((int) ((len >>> (8 * i)) & 0xFF));
-                    }
+            QueuedFrame frame = new QueuedFrame(opcode, data, droppable);
+            if (outQueue.offer(frame)) return;
+            if (droppable) {
+                // Telemetry frame under backpressure: drop oldest telemetry frame if present, else skip.
+                QueuedFrame head = outQueue.peek();
+                if (head != null && head.droppable) {
+                    outQueue.poll();
+                    outQueue.offer(frame);
                 }
-                out.write(data);
-                out.flush();
+                return;
+            }
+            // Control / safety / pong frame cannot be enqueued -> client is stalled; disconnect it.
+            close();
+            if (onStalledClose != null) onStalledClose.run();
+        }
+
+        private void writeLoop() {
+            try {
+                while (!closed) {
+                    QueuedFrame frame = outQueue.take();
+                    writeFrameBlocking(frame.opcode, frame.data);
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
             } catch (IOException e) {
                 close();
             }
         }
 
+        private void writeFrameBlocking(int opcode, byte[] data) throws IOException {
+            out.write(0x80 | (opcode & 0x0F));
+            int len = data.length;
+            if (len < 126) {
+                out.write(len);
+            } else if (len <= 65535) {
+                out.write(126);
+                out.write((len >> 8) & 0xFF);
+                out.write(len & 0xFF);
+            } else {
+                out.write(127);
+                for (int i = 7; i >= 0; i--) {
+                    out.write((int) ((len >>> (8 * i)) & 0xFF));
+                }
+            }
+            out.write(data);
+            out.flush();
+        }
+
         void close() {
+            if (closed) return;
             closed = true;
+            outQueue.clear();
+            Thread wt = writerThread;
+            if (wt != null) wt.interrupt();
             try { sock.close(); } catch (IOException ignored) {}
         }
     }

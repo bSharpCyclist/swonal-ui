@@ -193,16 +193,18 @@ class McbBridgeCoreTest {
         };
         core.executeAsyncSafetyDisengage("WS_CLIENT_LOST", "test");
 
-        // Re-engage with 1 client and expire heartbeat past 5000 ms
+        // Re-engage with 1 client and expire heartbeat past 5000 ms while keeping board telemetry fresh
         events.scheduledDisengageReasons.clear();
         events.clientCount = 1;
         sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
         core.updateHeartbeat();
         clock.advance(McbBridgeCore.HEARTBEAT_TIMEOUT_MS - 100);
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
         core.runSafetyWatchdogTick();
         assertTrue(events.scheduledDisengageReasons.isEmpty());
 
         clock.advance(200);
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
         core.runSafetyWatchdogTick();
         assertEquals(List.of("HEARTBEAT_TIMEOUT"), events.scheduledDisengageReasons);
     }
@@ -331,6 +333,92 @@ class McbBridgeCoreTest {
         assertNull(core.requestNativeSleep());
         assertEquals(1, sleepCalls.get());
         assertFalse(core.weightEnabled);
+    }
+
+    @Test
+    void watchdogDisengagesWhenTelemetryBecomesStaleWhileEngaged() {
+        events.clientCount = 1;
+        sendMotorSample(false, 35.0, 35.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        core.updateHeartbeat();
+
+        // Advance past TELEMETRY_STALE_MS while keeping WS heartbeat fresh
+        clock.advance(McbBridgeCore.TELEMETRY_STALE_MS + 100);
+        core.updateHeartbeat();
+        core.runSafetyWatchdogTick();
+
+        assertEquals(List.of("TELEMETRY_STALE"), events.scheduledDisengageReasons);
+    }
+
+    @Test
+    void acceptedEngageMarksPendingEngageUntilFreshSampleResolves() throws Exception {
+        assertNull(core.setTargetWeight(30.0, "standard", 0, true));
+        assertNull(core.enableWeight());
+
+        // Immediately after WEIGHT ON succeeds (before next 0x1024), weight is treated as engaged
+        assertTrue(core.isEngaged());
+        assertTrue(core.weightEnabled);
+        assertNotNull(core.setTargetWeight(40.0, "standard", 0, false));
+        assertNotNull(core.setAccessory("BAR", false));
+
+        // Second toggleWeight() must send WEIGHT OFF (rack_en=1), not WEIGHT ON again
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        assertNull(core.toggleWeight());
+        JSONObject lastSent = new JSONObject(transport.sent.get(transport.sent.size() - 1));
+        assertEquals(McbBridgeCore.MSG_RACK, lastSent.getInt("msgtype"));
+        assertEquals(1, lastSent.getJSONObject("body").getInt("rack_en"));
+        assertFalse(core.isEngaged());
+    }
+
+    @Test
+    void setAccessoryRefusedUnconditionallyWhenStaleUnboundOrFault() {
+        // Stale telemetry -> refused even when requireDisengaged=false
+        clock.advance(McbBridgeCore.TELEMETRY_STALE_MS + 50);
+        assertNotNull(core.setAccessory("BAR", false));
+        assertEquals("HANDLES", core.activeAccessory);
+
+        // Fresh telemetry + FAULT -> refused even when requireDisengaged=false
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+        core.motorState = "FAULT";
+        assertNotNull(core.setAccessory("BAR", false));
+        assertEquals("HANDLES", core.activeAccessory);
+
+        // Fresh telemetry + IDLE + unbound -> refused
+        core.motorState = "IDLE_WEIGHT_OFF";
+        transport.bound.set(false);
+        assertNotNull(core.setAccessory("BAR", false));
+        assertEquals("HANDLES", core.activeAccessory);
+    }
+
+    @Test
+    void missingOrNonBooleanIsRackedNeverAdvancesFreshnessOrConfirmsWeightOff() {
+        // Engage weight, then deliver malformed 0x1024 frames missing is_racked or with string "true"
+        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        clock.onSleep = () -> {
+            core.handleMcbMessage("{\"msgtype\":4132,\"body\":{}}");
+            core.handleMcbMessage("{\"msgtype\":4132,\"body\":{\"is_racked\":\"true\"}}");
+            clock.advance(300L);
+        };
+
+        assertFalse(core.disableWeightConfirmed("WS_DISABLE"));
+        assertEquals("FAULT", core.motorState);
+        assertTrue(core.weightEnabled);
+        clock.advance(10L);
+        assertFalse(core.isTelemetryFresh(), "Malformed frames must not refresh telemetry timestamp");
+    }
+
+    @Test
+    void beginShutdownPreventsSubsequentEngageAndMutation() {
+        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        assertTrue(core.beginShutdown());
+        assertNotNull(core.enableWeight());
+        assertNotNull(core.setTargetWeight(20.0, "standard", 0, false));
+        assertNotNull(core.setAccessory("BAR", false));
     }
 
     @Test

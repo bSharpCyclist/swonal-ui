@@ -121,13 +121,29 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
             return "Can't sleep right now"
         }
         dismissWarning()
-        if (repo.canUseNativeSleep() && repo.requestNativeSleep()) {
-            // Real SCREEN_OFF (Tonal 2): MCBServiceElite spins down the fans while SPI stays alive.
-            if (generation == stopGeneration && blankOverlay == null) {
-                engageGate.releaseWithoutOverlay()
+        if (repo.canUseNativeSleep()) {
+            if (repo.requestNativeSleep()) {
+                // Real SCREEN_OFF (Tonal 2): MCBServiceElite spins down the fans while SPI stays alive.
+                if (generation == stopGeneration && blankOverlay == null) {
+                    engageGate.releaseWithoutOverlay()
+                }
+                IdleActivityTracker.noteActivity()
+                return null
             }
-            IdleActivityTracker.noteActivity()
-            return null
+            if (generation != stopGeneration) return "Can't sleep right now"
+            // Native sleep may have returned HTTP 503 because board telemetry stopped confirming
+            // WEIGHT OFF: reconfirm off before allowing the blank overlay to cover WEIGHT OFF.
+            val reconfirm = repo.disableWeightAndConfirmOff()
+            if (generation != stopGeneration) return "Can't sleep right now"
+            if (reconfirm != WeightOffConfirmation.Result.CONFIRMED_OFF) {
+                if (blankOverlay == null) engageGate.releaseWithoutOverlay()
+                return if (reconfirm == WeightOffConfirmation.Result.STILL_ENGAGED) {
+                    "Tonal still reports weight engaged, so it won't sleep. Press WEIGHT OFF and try again."
+                } else {
+                    "Couldn't confirm weight is off (the motor isn't reporting), so Tonal won't sleep. " +
+                        "Press WEIGHT OFF, check the motor connection, and try again."
+                }
+            }
         }
         if (generation != stopGeneration || activity.isFinishing || activity.isDestroyed ||
             !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
@@ -344,7 +360,16 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
             IdleActivityTracker.noteActivity()
             return
         }
-        if (generation != stopGeneration || activity.isFinishing || activity.isDestroyed ||
+        if (generation != stopGeneration) return
+        // Reconfirm WEIGHT OFF after a failed native-sleep request (e.g. HTTP 503) before blanking.
+        val reconfirm = repo.disableWeightAndConfirmOff()
+        if (generation != stopGeneration) return
+        if (reconfirm != WeightOffConfirmation.Result.CONFIRMED_OFF) {
+            if (blankOverlay == null) engageGate.releaseWithoutOverlay()
+            IdleActivityTracker.noteActivity()
+            return
+        }
+        if (activity.isFinishing || activity.isDestroyed ||
             !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         ) {
             if (blankOverlay == null) engageGate.releaseWithoutOverlay()

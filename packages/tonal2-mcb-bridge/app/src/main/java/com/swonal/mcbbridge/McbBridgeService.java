@@ -57,7 +57,8 @@ public class McbBridgeService extends Service {
     private static final long REBIND_RETRY_MS = 3000L;
 
     private volatile IBinder mcbBinder = null;
-    private final AtomicBoolean bound = new AtomicBoolean(false);
+    private final AtomicBoolean serviceBound = new AtomicBoolean(false);
+    private final AtomicBoolean listenerRegistered = new AtomicBoolean(false);
     private volatile boolean destroyed = false;
 
     private final ExecutorService cmdExecutor = Executors.newSingleThreadExecutor();
@@ -115,24 +116,16 @@ public class McbBridgeService extends Service {
         @Override
         public void onServiceConnected(ComponentName name, IBinder service) {
             mcbBinder = service;
-            bound.set(true);
-            if (core != null) core.setLastBindError("");
+            serviceBound.set(true);
+            listenerRegistered.set(false);
             Log.i(TAG, "Bound to RiptMcbService");
-            try {
-                int st = callGetState(service);
-                if (core != null) core.setMcbState(st);
-                Log.i(TAG, "RiptMcbService.getState() = " + st);
-                callAddListener(service);
-                Log.i(TAG, "Registered IRiptMcbServiceListener");
-            } catch (Throwable t) {
-                if (core != null) core.setLastBindError(t.toString());
-                Log.e(TAG, "Error registering listener: " + t, t);
-            }
+            initializeBoundService(service);
         }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
-            bound.set(false);
+            serviceBound.set(false);
+            listenerRegistered.set(false);
             mcbBinder = null;
             if (core != null) core.onTransportDisconnected();
             scheduleRebind();
@@ -140,10 +133,31 @@ public class McbBridgeService extends Service {
     };
 
     private final Runnable rebindRunnable = () -> {
-        if (!destroyed && !bound.get()) {
+        if (destroyed) return;
+        if (!serviceBound.get() || mcbBinder == null) {
             bindMcbService();
+        } else if (!listenerRegistered.get()) {
+            initializeBoundService(mcbBinder);
         }
     };
+
+    private void initializeBoundService(IBinder service) {
+        if (destroyed || service == null) return;
+        try {
+            int st = callGetState(service);
+            if (core != null) core.setMcbState(st);
+            Log.i(TAG, "RiptMcbService.getState() = " + st);
+            callAddListener(service);
+            listenerRegistered.set(true);
+            if (core != null) core.setLastBindError("");
+            Log.i(TAG, "Registered IRiptMcbServiceListener");
+        } catch (Throwable t) {
+            listenerRegistered.set(false);
+            if (core != null) core.setLastBindError(t.toString());
+            Log.e(TAG, "Error registering listener (will retry): " + t, t);
+            scheduleRebind();
+        }
+    }
 
     @Override
     public void onCreate() {
@@ -153,7 +167,7 @@ public class McbBridgeService extends Service {
         McbBridgeCore.Transport transport = new McbBridgeCore.Transport() {
             @Override
             public boolean isBound() {
-                return bound.get() && mcbBinder != null;
+                return serviceBound.get() && listenerRegistered.get() && mcbBinder != null;
             }
 
             @Override
@@ -246,8 +260,10 @@ public class McbBridgeService extends Service {
                 Log.w(TAG, "Ignored invalid configure_swonal_slot extra: " + slot);
             }
         }
-        if (!bound.get()) {
+        if (!serviceBound.get() || mcbBinder == null) {
             bindMcbService();
+        } else if (!listenerRegistered.get()) {
+            initializeBoundService(mcbBinder);
         }
         if (intent != null && intent.getBooleanExtra(EXTRA_LAUNCH_KIOSK, false)) {
             mainHandler.postDelayed(() -> {
@@ -269,22 +285,49 @@ public class McbBridgeService extends Service {
     public void onDestroy() {
         destroyed = true;
         mainHandler.removeCallbacksAndMessages(null);
+        // Stop accepting WebSocket commands first, then enter shutdown under cmdLock so no
+        // in-flight enable_weight can race past the teardown WEIGHT OFF decision.
+        if (wsServer != null) wsServer.stop();
+        if (watchdogTimer != null) watchdogTimer.shutdownNow();
+
+        final boolean needsDisengage = (core != null) && core.beginShutdown();
+        final IBinder binderSnapshot = mcbBinder;
+        if (needsDisengage && binderSnapshot != null) {
+            // Keep listener and Binder transport active on a background thread until fresh board
+            // telemetry confirms WEIGHT OFF (or bounded timeout expires), never blocking main.
+            cmdExecutor.submit(() -> {
+                try {
+                    boolean confirmed = core.disableWeightConfirmed("SERVICE_DESTROY");
+                    if (!confirmed) {
+                        Log.e(TAG, "Teardown WEIGHT OFF not confirmed on first attempt; retrying once");
+                        core.disableWeightConfirmed("SERVICE_DESTROY_RETRY");
+                    }
+                } catch (Throwable t) {
+                    Log.e(TAG, "Teardown WEIGHT OFF failed: " + t, t);
+                } finally {
+                    finishBinderTeardown(binderSnapshot);
+                    cmdExecutor.shutdown();
+                }
+            });
+        } else {
+            finishBinderTeardown(binderSnapshot);
+            cmdExecutor.shutdownNow();
+        }
+        super.onDestroy();
+    }
+
+    private void finishBinderTeardown(IBinder binderSnapshot) {
         try {
-            if (core != null && core.isWeightPossiblyOn()) {
-                core.sendRackCommand(true);
+            if (binderSnapshot != null && listenerRegistered.getAndSet(false)) {
+                callRemoveListener(binderSnapshot);
             }
         } catch (Throwable ignored) {}
-        if (watchdogTimer != null) watchdogTimer.shutdownNow();
-        cmdExecutor.shutdownNow();
         try {
-            IBinder b = mcbBinder;
-            if (b != null) callRemoveListener(b);
+            if (serviceBound.getAndSet(false)) {
+                unbindService(serviceConn);
+            }
         } catch (Throwable ignored) {}
-        try {
-            unbindService(serviceConn);
-        } catch (Throwable ignored) {}
-        if (wsServer != null) wsServer.stop();
-        super.onDestroy();
+        mcbBinder = null;
     }
 
     @Override
@@ -354,7 +397,7 @@ public class McbBridgeService extends Service {
 
     private boolean callMessageSend(String jsonStr) throws RemoteException {
         IBinder svc = mcbBinder;
-        if (svc == null || !bound.get()) {
+        if (svc == null || !serviceBound.get()) {
             throw new RemoteException("RiptMcbService not bound");
         }
         Parcel data = Parcel.obtain();

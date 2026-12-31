@@ -180,6 +180,29 @@ class LocalWsServerTest {
     }
 
     @Test
+    void webSocketRejectsBrowserOriginHeaderWithForbidden() throws Exception {
+        try (Socket sock = new Socket("127.0.0.1", server.getBoundPort())) {
+            sock.setSoTimeout(3000);
+            OutputStream out = sock.getOutputStream();
+            InputStream in = sock.getInputStream();
+
+            String handshake = "GET /ws HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + server.getBoundPort() + "\r\n"
+                    + "Origin: https://evil.example\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n"
+                    + "Sec-WebSocket-Version: 13\r\n\r\n";
+            out.write(handshake.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            String headers = readHttpHeaders(in);
+            assertTrue(headers.contains("403 Forbidden"), "Expected 403 Forbidden, got: " + headers);
+            assertEquals(0, server.clientCount());
+        }
+    }
+
+    @Test
     void webSocketHandshakeCommandsAndDisconnectSafetyDisengage() throws Exception {
         try (Socket sock = new Socket("127.0.0.1", server.getBoundPort())) {
             sock.setSoTimeout(3000);

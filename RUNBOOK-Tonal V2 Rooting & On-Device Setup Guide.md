@@ -306,6 +306,8 @@ chmod +x magiskboot magiskinit magisk init-ld
 
 cp ../extracted/assets/boot_patch.sh .
 cp ../extracted/assets/util_functions.sh .
+# Magisk v31+ requires stub.apk in the working directory during boot_patch.sh
+cp ../extracted/assets/stub.apk .
 cp "$BACKUP_BOOT" "boot_${CUSTOM_SLOT}.bin"
 
 # 3. Patch with Magisk (KEEPVERITY=true & KEEPFORCEENCRYPT=true preserve Android 10 dynamic mount integrity)
@@ -477,11 +479,14 @@ cd packages/tonal2-mcb-bridge
 adb install -r packages/tonal2-mcb-bridge/app/build/outputs/apk/release/app-release.apk
 adb install -r swonal-kiosk.apk
 
-# 2. Allow the bridge to launch Swonal Kiosk from boot on Android 10, enable native fan-off sleep, and exempt both from Doze
+# 2. Allow the bridge to launch Swonal Kiosk from boot on Android 10, enable native fan-off sleep,
+#    exempt both from Doze, and disable Swonal Kiosk's non-slot-aware Tonal 1 BootReceiver so ONLY
+#    com.swonal.mcbbridge's slot-aware BootReceiver runs at boot (keeps Stock slot rollback clean).
 adb shell "su -c 'appops set com.swonal.mcbbridge SYSTEM_ALERT_WINDOW allow'"
 adb shell "su -c 'dpm set-active-admin com.swonal.mcbbridge/.SleepAdminReceiver'"
 adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.mcbbridge'"
 adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.kiosk'"
+adb shell "su -c 'pm disable com.swonal.kiosk/.receiver.BootReceiver'"
 
 # 3. ONLY if your custom rooted slot is _b (skip if your custom slot is _a, which is the default):
 # adb shell "su -c 'am start-foreground-service -n com.swonal.mcbbridge/.McbBridgeService --es configure_swonal_slot _b'"
@@ -526,6 +531,7 @@ Because your Stock slot was never modified and no Stock Tonal packages or Device
 3. Power off, disconnect USB-C, and power on normally.
    * Stock Tonal boots untouched.
    * `com.swonal.mcbbridge`'s `BootReceiver` checks `ro.boot.slot_suffix`, sees the Stock slot, and exits immediately as a complete no-op.
+   * Because Phase 6 disabled `com.swonal.kiosk/.receiver.BootReceiver` (leaving boot orchestration solely to our slot-aware bridge), Swonal Kiosk will **not** launch over Stock Tonal on the Stock slot. *(If you skipped that command in Phase 6, run `adb shell "su -c 'pm disable com.swonal.kiosk/.receiver.BootReceiver'"` or `adb uninstall com.swonal.kiosk` before switching back.)*
 
 ---
 

@@ -153,6 +153,9 @@ public class McbBridgeCore {
     private volatile long lastButtonPressElapsedMs = -BUTTON_DEBOUNCE_MS;
     private final AtomicBoolean watchdogDisengageInFlight = new AtomicBoolean(false);
     private final AtomicBoolean disengageInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    private volatile boolean pendingEngage = false;
+    private final AtomicLong engageSeqAtSend = new AtomicLong(0L);
     private final AtomicLong disengageMinSeq = new AtomicLong(0L);
     private final AtomicInteger consecutiveRackedAfterSend = new AtomicInteger(0);
 
@@ -242,12 +245,25 @@ public class McbBridgeCore {
         return age >= 0 && age <= TELEMETRY_STALE_MS;
     }
 
+    /**
+     * Enters shutdown atomically under {@code cmdLock}, making teardown mutually exclusive with
+     * {@link #enableWeight()}, {@link #setTargetWeight}, and {@link #setAccessory}.
+     *
+     * @return {@code true} if weight may currently be engaged and requires a final WEIGHT OFF.
+     */
+    public boolean beginShutdown() {
+        synchronized (cmdLock) {
+            shuttingDown.set(true);
+            return isWeightPossiblyOn();
+        }
+    }
+
     public boolean isEngaged() {
-        return weightEnabled || !lastIsRacked;
+        return weightEnabled || !lastIsRacked || pendingEngage;
     }
 
     public boolean isWeightPossiblyOn() {
-        if (weightEnabled || !lastIsRacked) return true;
+        if (isEngaged()) return true;
         if (!transport.isBound() || !isTelemetryFresh()) return true;
         return false;
     }
@@ -266,8 +282,15 @@ public class McbBridgeCore {
             boolean engaged = isEngaged();
             Events ev = events;
 
-            // 1. Heartbeat / WS client loss watchdog while weight is engaged
+            // 1. Stale board telemetry, heartbeat timeout, or WS client loss while weight is engaged
             if (engaged) {
+                if (!isTelemetryFresh()) {
+                    triggerAsyncSafetyDisengage(
+                            "TELEMETRY_STALE",
+                            "Watchdog disengage: board telemetry stale while weight engaged"
+                    );
+                    return;
+                }
                 long hb = lastHeartbeatElapsedMs.get();
                 boolean noClients = (ev == null || ev.activeClientCount() == 0);
                 boolean hbExpired = (hb >= 0 && (now - hb) > HEARTBEAT_TIMEOUT_MS);
@@ -384,6 +407,7 @@ public class McbBridgeCore {
                     if (telemetrySeq.get() > seqBefore
                             && lastIsRacked
                             && consecutiveRackedAfterSend.get() >= DISENGAGE_SETTLE_SAMPLES) {
+                        pendingEngage = false;
                         weightEnabled = false;
                         appliedWeightLb = 0.0;
                         motorBaseWeightLb = 0.0;
@@ -424,6 +448,9 @@ public class McbBridgeCore {
 
     public String enableWeight() {
         synchronized (cmdLock) {
+            if (shuttingDown.get()) {
+                return "Bridge is shutting down";
+            }
             if (!transport.isBound() || !isTelemetryFresh()) {
                 return "Motor board link unavailable or telemetry stale";
             }
@@ -436,9 +463,16 @@ public class McbBridgeCore {
             try {
                 String profErr = sendCurrentProfileLocked();
                 if (profErr != null) return profErr;
+                long seqBefore = telemetrySeq.get();
                 boolean ok = sendRackCommand(false);
                 if (!ok) return "MCBService rejected WEIGHT ON";
+                // Conservatively treat weight as engaged until a fresh 0x1024 sample resolves it.
+                engageSeqAtSend.set(seqBefore);
+                pendingEngage = true;
+                weightEnabled = true;
+                motorState = "ENGAGED";
                 updateHeartbeat();
+                notifyTelemetry(true);
                 return null;
             } catch (Throwable t) {
                 log.error("enableWeight failed: " + t, t);
@@ -475,6 +509,9 @@ public class McbBridgeCore {
         int clampedPct = Math.max(0, Math.min(100, modPct));
 
         synchronized (cmdLock) {
+            if (shuttingDown.get()) {
+                return "Bridge is shutting down";
+            }
             if (requireDisengaged && isWeightPossiblyOn()) {
                 return "Cannot change weight while weight is engaged or telemetry is stale";
             }
@@ -513,11 +550,20 @@ public class McbBridgeCore {
         if (acc == null || acc.trim().isEmpty()) return "Invalid accessory";
         String norm = acc.trim().toUpperCase(Locale.US);
         synchronized (cmdLock) {
+            if (shuttingDown.get()) {
+                return "Bridge is shutting down";
+            }
             if (requireDisengaged && isWeightPossiblyOn()) {
                 return "Cannot change accessory while weight is engaged or telemetry is stale";
             }
             if (isEngaged()) {
                 return "Cannot change accessory while weight is engaged";
+            }
+            if ("FAULT".equals(motorState)) {
+                return "Cannot change accessory while motor is in FAULT state";
+            }
+            if (!transport.isBound() || !isTelemetryFresh()) {
+                return "Motor board link unavailable or telemetry stale";
             }
             activeAccessory = norm;
             notifyTelemetry(true);
@@ -625,10 +671,20 @@ public class McbBridgeCore {
             if (body == null) body = obj;
 
             if (msgCode == MSG_MOTOR_SAMPLE) {
+                Object rawRacked = body.opt("is_racked");
+                if (!(rawRacked instanceof Boolean)) {
+                    log.warn("Ignoring 0x1024 motor sample with missing or non-boolean is_racked");
+                    return;
+                }
+                boolean isRacked = (Boolean) rawRacked;
+
                 lastTelemetryElapsedMs.set(clock.elapsedRealtimeMs());
                 long seq = telemetrySeq.incrementAndGet();
 
-                boolean isRacked = body.optBoolean("is_racked", true);
+                if (pendingEngage && seq > engageSeqAtSend.get()) {
+                    pendingEngage = false;
+                }
+
                 double applied = body.optDouble(
                         "total_weight_applied_lbs",
                         body.optDouble("base_weight_applied_lbs", 0.0)
