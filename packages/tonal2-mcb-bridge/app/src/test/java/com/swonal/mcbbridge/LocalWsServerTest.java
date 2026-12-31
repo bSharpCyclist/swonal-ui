@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LocalWsServerTest {
@@ -107,6 +108,7 @@ class LocalWsServerTest {
             }
         });
 
+        core.handleMcbMessage("{\"msgtype\":4130,\"body\":{\"part_number\":\"500-0131\",\"hardware_revision\":\"003\",\"firmware_version\":\"2.2.0.0\"}}");
         core.handleMcbMessage("{\"msgtype\":4132,\"body\":{\"is_racked\":true}}");
         server.start();
         assertTrue(server.awaitBound(3000), "Server failed to bind loopback port");
@@ -240,16 +242,49 @@ class LocalWsServerTest {
             assertEquals("set_weight", ack.getString("command"));
             assertEquals("req-42", ack.getString("request"));
 
-            // expect_accessory -> accessory_expectation reply
+            // expect_accessory -> accessory_expectation reply with honest persisted=false
             sendMaskedTextFrame(out, "{\"type\":\"expect_accessory\",\"accessory\":\"BAR\",\"request\":\"acc-1\"}");
             JSONObject accReply = readUntilType(in, "accessory_expectation");
             assertEquals("BAR", accReply.getString("expected_accessory"));
             assertTrue(accReply.getBoolean("button_engage_held"));
+            assertFalse(accReply.getBoolean("persisted"));
+            assertEquals("NOT_PERSISTED", accReply.getString("code"));
             assertEquals("acc-1", accReply.getString("request"));
 
-            // Simulate engaged weight, then drop the sole WebSocket client -> must trigger WS_DISCONNECT disengage
-            disengageLatch = new CountDownLatch(1);
+            // Invalid accessory on expect_accessory returns an error frame
+            sendMaskedTextFrame(out, "{\"type\":\"expect_accessory\",\"accessory\":\"INVALID_BENCH\"}");
+            JSONObject badAccErr = readUntilType(in, "error");
+            assertEquals("expect_accessory", badAccErr.getString("command"));
+            assertFalse(badAccErr.has("code"));
+
+            // Clear expected_accessory so engagement is not held
+            sendMaskedTextFrame(out, "{\"type\":\"expect_accessory\",\"accessory\":null,\"request\":\"acc-clear\"}");
+            JSONObject clearReply = readUntilType(in, "accessory_expectation");
+            assertTrue(clearReply.isNull("expected_accessory"));
+            assertFalse(clearReply.getBoolean("button_engage_held"));
+
+            // Invalid profile returns uncoded error frame
+            sendMaskedTextFrame(out, "{\"type\":\"set_weight\",\"weight_lb\":45,\"profile\":\"turbo\",\"require_disengaged\":true}");
+            JSONObject badProfErr = readUntilType(in, "error");
+            assertEquals("set_weight", badProfErr.getString("command"));
+            assertFalse(badProfErr.has("code"));
+
+            // Engage weight, then verify set_weight and set_accessory return coded ENGAGED refusals
+            core.enableWeight();
             core.handleMcbMessage("{\"msgtype\":4132,\"body\":{\"is_racked\":false,\"total_weight_applied_lbs\":45.0}}");
+
+            sendMaskedTextFrame(out, "{\"type\":\"set_weight\",\"weight_lb\":50,\"profile\":\"standard\",\"require_disengaged\":true}");
+            JSONObject engWeightErr = readUntilType(in, "error");
+            assertEquals("set_weight", engWeightErr.getString("command"));
+            assertEquals("ENGAGED", engWeightErr.getString("code"));
+
+            sendMaskedTextFrame(out, "{\"type\":\"set_accessory\",\"accessory\":\"BAR\",\"require_disengaged\":true}");
+            JSONObject engAccErr = readUntilType(in, "error");
+            assertEquals("set_accessory", engAccErr.getString("command"));
+            assertEquals("ENGAGED", engAccErr.getString("code"));
+
+            // Drop the sole WebSocket client while engaged -> must trigger WS_DISCONNECT disengage
+            disengageLatch = new CountDownLatch(1);
         }
 
         assertTrue(disengageLatch.await(3, TimeUnit.SECONDS), "Expected WS_DISCONNECT safety disengage");

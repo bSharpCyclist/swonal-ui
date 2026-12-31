@@ -29,7 +29,8 @@ class McbBridgeCoreTest {
         clock = new FakeClock(10_000L);
         events = new RecordingEvents();
         core = new McbBridgeCore(transport, clock, events, BridgeLogger.NOOP);
-        // Seed one fresh racked telemetry sample so core starts with live board state
+        // Seed verified Tonal 2 MCB announcement + one fresh racked telemetry sample
+        sendDeviceInfo("500-0131", "003", "2.2.0.0");
         sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
     }
 
@@ -38,6 +39,11 @@ class McbBridgeCoreTest {
         JSONObject health = new JSONObject(core.buildHealthJson());
         assertEquals("ok", health.getString("status"));
         assertEquals("tonal2", health.getString("machine_model"));
+        assertEquals("announcement", health.getString("machine_model_source"));
+        assertEquals("announcement", health.getString("firmware_verified_by"));
+        assertEquals("2.2.0.0", health.getString("firmware_version"));
+        assertEquals("500-0131_rev003", health.getString("board"));
+        assertTrue(health.isNull("firmware_problem"));
         assertEquals(5.0, health.getDouble("minimum_resistance_lb"), 0.001);
         assertEquals(125.0, health.getDouble("maximum_resistance_lb"), 0.001);
         assertEquals(125.0, health.getDouble("model_max_per_cable_lb"), 0.001);
@@ -48,15 +54,67 @@ class McbBridgeCoreTest {
     }
 
     @Test
+    void firmwareVerificationGatesEngageAndWeightUntilVerified0x1022() throws Exception {
+        McbBridgeCore fresh = new McbBridgeCore(transport, clock, events, BridgeLogger.NOOP);
+        sendMotorSampleTo(fresh, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+
+        // Before 0x1022 arrives: honest unverified status, no guessed board/firmware, commands refused
+        JSONObject before = new JSONObject(fresh.buildHealthJson());
+        assertEquals("none", before.getString("firmware_verified_by"));
+        assertEquals("bridge", before.getString("machine_model_source"));
+        assertTrue(before.isNull("board"));
+        assertTrue(before.isNull("firmware_version"));
+        assertFalse(before.isNull("firmware_problem"));
+        assertFalse(fresh.isFirmwareVerified());
+
+        assertNotNull(fresh.enableWeight());
+        McbBridgeCore.CommandResult weightBefore = fresh.setTargetWeight(25.0, "standard", 0, true);
+        assertFalse(weightBefore.isOk());
+        assertNull(weightBefore.code, "Unverified firmware refusal must be uncoded so kiosk does not retry");
+
+        // Non-MCB peripheral 0x1022 must be ignored
+        fresh.handleMcbMessage("{\"msgtype\":4130,\"body\":{\"part_number\":\"500-0010\",\"hardware_revision\":\"001\",\"firmware_version\":\"2.2.0.0\"}}");
+        assertFalse(fresh.isFirmwareVerified());
+
+        // Unknown Tonal 2 MCB firmware stays unverified and refuses commands
+        fresh.handleMcbMessage("{\"msgtype\":4130,\"body\":{\"part_number\":\"500-0131\",\"hardware_revision\":\"003\",\"firmware_version\":\"9.9.9.9\"}}");
+        assertFalse(fresh.isFirmwareVerified());
+        JSONObject unknown = new JSONObject(fresh.buildHealthJson());
+        assertEquals("none", unknown.getString("firmware_verified_by"));
+        assertEquals("9.9.9.9", unknown.getString("firmware_version"));
+        assertEquals("500-0131_rev003", unknown.getString("board"));
+        assertFalse(unknown.isNull("firmware_problem"));
+        assertNotNull(fresh.enableWeight());
+        assertFalse(fresh.setTargetWeight(25.0, "standard", 0, true).isOk());
+
+        // WEIGHT OFF must ALWAYS succeed even while firmware is unverified
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSampleTo(fresh, true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        assertTrue(fresh.disableWeightConfirmed("EMERGENCY_UNVERIFIED"));
+        clock.onSleep = null;
+
+        // Verified firmware (2.3.2.0) unlocks setTargetWeight & enableWeight
+        fresh.handleMcbMessage("{\"msgtype\":4130,\"body\":{\"part_number\":\"500-0131\",\"hardware_revision\":\"003\",\"firmware_version\":\"2.3.2.0\"}}");
+        assertTrue(fresh.isFirmwareVerified());
+        assertTrue(fresh.setTargetWeight(25.0, "standard", 0, true).isOk());
+        assertNull(fresh.enableWeight());
+    }
+
+    @Test
     void setTargetWeightEnforcesBoundsAndClampsModeExtraLoad() throws Exception {
-        assertNotNull(core.setTargetWeight(4.9, "standard", 0, true));
-        assertNotNull(core.setTargetWeight(125.1, "standard", 0, true));
-        assertNotNull(core.setTargetWeight(Double.NaN, "standard", 0, true));
-        assertNotNull(core.setTargetWeight(Double.POSITIVE_INFINITY, "standard", 0, true));
+        assertFalse(core.setTargetWeight(4.9, "standard", 0, true).isOk());
+        assertFalse(core.setTargetWeight(125.1, "standard", 0, true).isOk());
+        assertFalse(core.setTargetWeight(Double.NaN, "standard", 0, true).isOk());
+        assertFalse(core.setTargetWeight(Double.POSITIVE_INFINITY, "standard", 0, true).isOk());
         assertTrue(transport.sent.isEmpty());
 
         // Composite chains+spotter near max per-cable load clamps extra load at 125.0 lb
-        assertNull(core.setTargetWeight(120.0, "chains+spotter", 20, true));
+        assertTrue(core.setTargetWeight(120.0, "chains+spotter", 20, true).isOk());
         assertEquals(1, transport.sent.size());
         JSONObject msg = new JSONObject(transport.sent.get(0));
         assertEquals(McbBridgeCore.MSG_MASS_PROFILE_SET, msg.getInt("msgtype"));
@@ -68,7 +126,7 @@ class McbBridgeCoreTest {
         assertEquals(10, body.getInt("control_mode"));
 
         // Smart Flex + Burnout sets rom_weight_mode=4 and spotter_mode=1
-        assertNull(core.setTargetWeight(40.0, "smart_flex+burnout", 25, true));
+        assertTrue(core.setTargetWeight(40.0, "smart_flex+burnout", 25, true).isOk());
         JSONObject sfBody = new JSONObject(transport.sent.get(1)).getJSONObject("body");
         assertEquals(40.0, sfBody.getDouble("base_weight_lbs"), 0.001);
         assertEquals(10.0, sfBody.getDouble("rom_weight_lbs"), 0.001);
@@ -76,34 +134,85 @@ class McbBridgeCoreTest {
         assertEquals(1, sfBody.getInt("spotter_mode"));
 
         // Eccentric sets ecc_weight_lbs and clamps at 125.0
-        assertNull(core.setTargetWeight(122.0, "eccentric", 50, true));
+        assertTrue(core.setTargetWeight(122.0, "eccentric", 50, true).isOk());
         JSONObject eccBody = new JSONObject(transport.sent.get(2)).getJSONObject("body");
         assertEquals(3, eccBody.getInt("ecc_weight_lbs"));
     }
 
     @Test
-    void setTargetWeightAndAccessoryRefusedWhileEngagedOrStale() {
-        // Engaged state
-        sendMotorSample(false, 25.0, 25.0, 0.0, 10.0, 10.0, 0.0, 0.0, 1);
-        assertNotNull(core.setTargetWeight(30.0, "standard", 0, true));
-        assertNotNull(core.setTargetWeight(30.0, "standard", 0, false));
-        assertNotNull(core.setAccessory("BAR", true));
-        assertNotNull(core.setAccessory("BAR", false));
+    void rejectsUnknownAccessoriesAndUnsupportedProfiles() {
+        // Unsupported profile modes rejected with no code and no transport writes
+        for (String badProfile : List.of("turbo", "standard+spotter", "chains+eccentric", "spotter+burnout", "drop_set")) {
+            McbBridgeCore.CommandResult res = core.setTargetWeight(25.0, badProfile, 10, true);
+            assertFalse(res.isOk(), "Expected profile rejected: " + badProfile);
+            assertNull(res.code);
+        }
+        assertTrue(transport.sent.isEmpty());
+
+        // All 12 valid profiles accepted
+        for (String goodProfile : McbBridgeCore.VALID_PROFILES) {
+            assertTrue(core.setTargetWeight(25.0, goodProfile, 10, true).isOk(), "Expected profile accepted: " + goodProfile);
+        }
+
+        // Unsupported accessories rejected in setAccessory and setExpectedAccessory
+        for (String badAcc : List.of("BENCH", "FOO", "", "   ")) {
+            McbBridgeCore.CommandResult accRes = core.setAccessory(badAcc, true);
+            assertFalse(accRes.isOk(), "Expected accessory rejected: " + badAcc);
+            assertNull(accRes.code);
+            McbBridgeCore.CommandResult expRes = core.setExpectedAccessory(badAcc);
+            assertFalse(expRes.isOk(), "Expected expectedAccessory rejected: " + badAcc);
+        }
+        assertEquals("HANDLES", core.activeAccessory);
+        assertNull(core.expectedAccessory);
+
+        // All 5 valid accessories accepted (case-insensitive) and null clears expectedAccessory
+        for (String goodAcc : McbBridgeCore.VALID_ACCESSORIES) {
+            assertTrue(core.setAccessory(goodAcc.toLowerCase(), true).isOk());
+            assertEquals(goodAcc, core.activeAccessory);
+            assertTrue(core.setExpectedAccessory(goodAcc.toLowerCase()).isOk());
+            assertEquals(goodAcc, core.expectedAccessory);
+        }
+        assertTrue(core.setExpectedAccessory(null).isOk());
+        assertNull(core.expectedAccessory);
+    }
+
+    @Test
+    void setTargetWeightAndAccessoryReturnCodedRefusalsWhileEngagedOrStale() {
+        // Engaged state -> coded ENGAGED refusal
+        engageAuthorized(25.0, 10.0, 10.0);
+        McbBridgeCore.CommandResult wEng = core.setTargetWeight(30.0, "standard", 0, true);
+        assertFalse(wEng.isOk());
+        assertEquals(McbBridgeCore.CODE_ENGAGED, wEng.code);
+
+        McbBridgeCore.CommandResult wEngNoFlag = core.setTargetWeight(30.0, "standard", 0, false);
+        assertFalse(wEngNoFlag.isOk());
+        assertEquals(McbBridgeCore.CODE_ENGAGED, wEngNoFlag.code);
+
+        McbBridgeCore.CommandResult aEng = core.setAccessory("BAR", true);
+        assertFalse(aEng.isOk());
+        assertEquals(McbBridgeCore.CODE_ENGAGED, aEng.code);
+
         assertEquals(5.0, core.targetWeightLb, 0.001);
         assertEquals("HANDLES", core.activeAccessory);
 
-        // Stale telemetry state
+        // Stale telemetry state -> coded LINK_LOST refusal
         sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1);
         clock.advance(McbBridgeCore.TELEMETRY_STALE_MS + 10);
         assertFalse(core.isTelemetryFresh());
-        assertNotNull(core.setTargetWeight(30.0, "standard", 0, true));
-        assertNotNull(core.setAccessory("BAR", true));
+
+        McbBridgeCore.CommandResult wStale = core.setTargetWeight(30.0, "standard", 0, true);
+        assertFalse(wStale.isOk());
+        assertEquals(McbBridgeCore.CODE_LINK_LOST, wStale.code);
+
+        McbBridgeCore.CommandResult aStale = core.setAccessory("BAR", true);
+        assertFalse(aStale.isOk());
+        assertEquals(McbBridgeCore.CODE_LINK_LOST, aStale.code);
     }
 
     @Test
     void setTargetWeightRollsBackWhenTransportRejectsProfile() {
         transport.acceptSends.set(false);
-        assertNotNull(core.setTargetWeight(50.0, "chains", 20, true));
+        assertFalse(core.setTargetWeight(50.0, "chains", 20, true).isOk());
         assertEquals(5.0, core.targetWeightLb, 0.001);
         assertEquals("standard", core.profileMode);
         assertEquals(0, core.modifierPct);
@@ -111,12 +220,10 @@ class McbBridgeCoreTest {
 
     @Test
     void disableWeightRequiresThreeFreshPostCommandRackedFrames() {
-        // Pre-seed 5 racked frames BEFORE disableWeightConfirmed is called — must NOT count!
         for (int i = 0; i < 5; i++) {
             sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
         }
-        // Now engage
-        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(30.0, 5.0, 5.0);
         assertTrue(core.weightEnabled);
 
         // Only deliver 2 racked frames after RACK is sent -> must fail confirmation and enter FAULT
@@ -154,7 +261,7 @@ class McbBridgeCoreTest {
 
     @Test
     void disableWeightStaysFaultWithWeightEnabledOnTransportFailure() {
-        sendMotorSample(false, 35.0, 35.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(35.0, 5.0, 5.0);
         transport.acceptSends.set(false);
 
         assertFalse(core.disableWeightConfirmed("EMERGENCY"));
@@ -163,8 +270,58 @@ class McbBridgeCoreTest {
     }
 
     @Test
+    void faultRetryLoopRetriesEveryTwoSecondsAndReconnectSchedulesDisengage() {
+        engageAuthorized(35.0, 5.0, 5.0);
+        core.motorState = "FAULT";
+
+        // First tick in FAULT while board still reports engaged schedules FAULT_RETRY
+        core.runSafetyWatchdogTick();
+        assertEquals(List.of("FAULT_RETRY"), events.scheduledDisengageReasons);
+
+        // Execute retry that fails to confirm (board stays engaged)
+        clock.onSleep = () -> clock.advance(300L);
+        core.executeAsyncSafetyDisengage("FAULT_RETRY", "retry1");
+        clock.onSleep = null;
+        assertEquals("FAULT", core.motorState);
+        assertTrue(core.weightEnabled);
+
+        // Refresh telemetry before 2 s retry interval elapses -> must NOT spam retries
+        events.scheduledDisengageReasons.clear();
+        sendMotorSample(false, 35.0, 35.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+
+        // Advance past FAULT_RETRY_INTERVAL_MS with fresh engaged telemetry -> retries again
+        clock.advance(McbBridgeCore.FAULT_RETRY_INTERVAL_MS);
+        sendMotorSample(false, 35.0, 35.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertEquals(List.of("FAULT_RETRY"), events.scheduledDisengageReasons);
+
+        // Even when FAULT_RETRY confirms 3 racked frames, motorState MUST remain FAULT until clearFault()
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        core.executeAsyncSafetyDisengage("FAULT_RETRY", "retry2");
+        assertEquals("FAULT", core.motorState);
+        assertFalse(core.weightEnabled);
+
+        // Binder reconnect schedules deliberate RECONNECT_DISENGAGE and preserves FAULT
+        events.scheduledDisengageReasons.clear();
+        core.onTransportConnected();
+        assertEquals(List.of("RECONNECT_DISENGAGE"), events.scheduledDisengageReasons);
+        racks.set(0);
+        core.executeAsyncSafetyDisengage("RECONNECT_DISENGAGE", "reconnect");
+        assertEquals("FAULT", core.motorState);
+        assertFalse(core.weightEnabled);
+    }
+
+    @Test
     void transportDisconnectEntersFaultAndEmitsSafetyEvent() {
-        sendMotorSample(false, 40.0, 40.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(40.0, 5.0, 5.0);
         transport.bound.set(false);
 
         core.onTransportDisconnected();
@@ -175,7 +332,7 @@ class McbBridgeCoreTest {
 
     @Test
     void watchdogDisengagesOnClientLossAndHeartbeatTimeout() {
-        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(30.0, 5.0, 5.0);
         core.updateHeartbeat();
 
         // No WS clients connected -> triggers WS_CLIENT_LOST
@@ -183,7 +340,6 @@ class McbBridgeCoreTest {
         core.runSafetyWatchdogTick();
         assertEquals(List.of("WS_CLIENT_LOST"), events.scheduledDisengageReasons);
 
-        // Reset async flag by executing with 3 racked frames
         AtomicInteger racks = new AtomicInteger(0);
         clock.onSleep = () -> {
             if (racks.getAndIncrement() < 3) {
@@ -192,11 +348,12 @@ class McbBridgeCoreTest {
             clock.advance(20L);
         };
         core.executeAsyncSafetyDisengage("WS_CLIENT_LOST", "test");
+        clock.onSleep = null;
 
         // Re-engage with 1 client and expire heartbeat past 5000 ms while keeping board telemetry fresh
         events.scheduledDisengageReasons.clear();
         events.clientCount = 1;
-        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(30.0, 5.0, 5.0);
         core.updateHeartbeat();
         clock.advance(McbBridgeCore.HEARTBEAT_TIMEOUT_MS - 100);
         sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
@@ -210,12 +367,138 @@ class McbBridgeCoreTest {
     }
 
     @Test
+    void inactivityCutoffDisengagesAfter45sStationaryAndResetsOnMovement() {
+        events.clientCount = 1;
+        engageAuthorized(30.0, 10.0, 10.0);
+
+        // Stay stationary (tiny < 2 cm jitter) for 40 s while keeping heartbeat + telemetry fresh
+        for (int i = 0; i < 40; i++) {
+            clock.advance(1000L);
+            core.updateHeartbeat();
+            sendMotorSample(false, 30.0, 30.0, 0.0, 10.2, 10.0, 0.0, 0.0, 0);
+            core.runSafetyWatchdogTick();
+        }
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+
+        // Move cable >= 2.0 cm (1.0 in = 2.54 cm) -> resets 45 s inactivity timer
+        clock.advance(1000L);
+        core.updateHeartbeat();
+        sendMotorSample(false, 30.0, 30.0, 0.0, 11.2, 10.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+
+        // Stay stationary for 44 s after the move -> still no cutout
+        for (int i = 0; i < 44; i++) {
+            clock.advance(1000L);
+            core.updateHeartbeat();
+            sendMotorSample(false, 30.0, 30.0, 0.0, 11.2, 10.0, 0.0, 0.0, 0);
+            core.runSafetyWatchdogTick();
+        }
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+
+        // One more second reaches 45 s stationary -> triggers INACTIVITY_CUTOFF
+        clock.advance(1000L);
+        core.updateHeartbeat();
+        sendMotorSample(false, 30.0, 30.0, 0.0, 11.2, 10.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertEquals(List.of("INACTIVITY_CUTOFF"), events.scheduledDisengageReasons);
+    }
+
+    @Test
+    void uncommandedEngageGuardDetectsSpontaneousEngageAndCorrelatesLegitimateHandlePresses() {
+        events.clientCount = 1;
+        core.updateHeartbeat();
+
+        // 1. Spontaneous is_racked=false with NO command and NO 0x2003 -> waits 500 ms grace then disengages
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        clock.advance(McbBridgeCore.UNCOMMANDED_LATCH_GRACE_MS - 50);
+        core.updateHeartbeat();
+        core.runSafetyWatchdogTick();
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+
+        clock.advance(100);
+        core.updateHeartbeat();
+        core.runSafetyWatchdogTick();
+        assertEquals(List.of("UNCOMMANDED_HARDWARE_ENGAGE"), events.scheduledDisengageReasons);
+
+        // Confirm disengage back to IDLE
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        core.executeAsyncSafetyDisengage("UNCOMMANDED_HARDWARE_ENGAGE", "test");
+        clock.onSleep = null;
+        events.scheduledDisengageReasons.clear();
+
+        // 2. Authorized enableWeight() survives an in-flight is_racked=true before is_racked=false
+        assertNull(core.enableWeight());
+        clock.advance(20);
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0); // in-flight pre-engage frame
+        clock.advance(20);
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0); // board engaged
+        clock.advance(600);
+        core.updateHeartbeat();
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertTrue(events.scheduledDisengageReasons.isEmpty(), "In-flight racked frame after enableWeight must not false-trip");
+
+        // Disengage cleanly
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+
+        // 3. Legitimate Smart Handle press where 0x2003 arrives BEFORE 0x1024 -> adopted, no disengage
+        clock.advance(McbBridgeCore.BUTTON_DEBOUNCE_MS + 50);
+        sendHandleButtonPress();
+        clock.advance(40);
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        clock.advance(600);
+        core.updateHeartbeat();
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+        assertEquals(1, events.handleActions.size());
+
+        // Disengage cleanly
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+
+        // 4. Legitimate Smart Handle press where 0x1024 arrives BEFORE 0x2003 (within 500 ms) -> adopted
+        clock.advance(McbBridgeCore.BUTTON_DEBOUNCE_MS + 50);
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        clock.advance(50);
+        sendHandleButtonPress();
+        clock.advance(600);
+        core.updateHeartbeat();
+        sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+        assertEquals(2, events.handleActions.size());
+    }
+
+    @Test
+    void heldSmartHandlePressDisengagesImmediatelyEvenWhen0x1024ArrivesBefore0x2003() {
+        events.clientCount = 1;
+        core.updateHeartbeat();
+        core.offTonalStepHeld = true;
+
+        // Firmware flips is_racked=false BEFORE 0x2003 reaches the bridge -> must disengage immediately
+        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        assertEquals(List.of("OFF_TONAL_STEP"), events.scheduledDisengageReasons);
+
+        // Trailing 0x2003 must NOT forward toggle_weight
+        clock.advance(20);
+        sendHandleButtonPress();
+        assertTrue(events.handleActions.isEmpty());
+    }
+
+    @Test
     void barTiltCutoutRequiresBarAccessoryAnd250msDwell() {
         events.clientCount = 1;
         core.updateHeartbeat();
 
         // Handles accessory should NEVER trigger BAR tilt cutout
-        sendMotorSample(false, 40.0, 40.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0); // 50.8 cm delta
+        engageAuthorized(40.0, 20.0, 0.0); // 50.8 cm delta
         core.runSafetyWatchdogTick();
         clock.advance(500);
         core.updateHeartbeat();
@@ -224,8 +507,8 @@ class McbBridgeCoreTest {
 
         // Switch to BAR while disengaged, then engage with >= 35 cm delta
         sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
-        assertNull(core.setAccessory("BAR", true));
-        sendMotorSample(false, 40.0, 40.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0); // 50.8 cm delta
+        assertTrue(core.setAccessory("BAR", true).isOk());
+        engageAuthorized(40.0, 20.0, 0.0); // 50.8 cm delta
         core.updateHeartbeat();
 
         core.runSafetyWatchdogTick(); // starts dwell timer
@@ -251,9 +534,11 @@ class McbBridgeCoreTest {
         assertTrue(events.handleActions.isEmpty(), "Held button press must not forward toggle_weight");
         assertEquals(List.of("STEP_LOAD_PENDING"), events.scheduledDisengageReasons);
 
-        // Advance past debounce and engage weight: handle press MUST forward toggle_weight even while held
+        // Engage legitimately, then activate hold: handle press MUST still forward toggle_weight to turn OFF
+        core.stepLoadHold = false;
         clock.advance(McbBridgeCore.BUTTON_DEBOUNCE_MS + 50);
-        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(25.0, 5.0, 5.0);
+        core.stepLoadHold = true;
         sendHandleButtonPress();
         assertEquals(List.of("toggle_weight"), events.handleActions);
 
@@ -265,8 +550,9 @@ class McbBridgeCoreTest {
 
     @Test
     void telemetryTranslationConvertsUnitsClampsArmsAndTracksProfileEcho() throws Exception {
-        assertNull(core.setTargetWeight(25.0, "standard", 0, true));
+        assertTrue(core.setTargetWeight(25.0, "standard", 0, true).isOk());
 
+        assertNull(core.enableWeight());
         sendMotorSample(false, 27.5, 25.0, -2.5, 10.0, 5.0, 4.0, -2.0, 7);
         core.handleMcbMessage("{\"msgtype\":4131,\"body\":{\"base_weight_lbs\":25.0,\"control_mode\":10}}");
         core.handleMcbMessage("{\"msgtype\":4128,\"body\":{\"left_cart_position\":99,\"right_cart_position\":0}}");
@@ -292,7 +578,6 @@ class McbBridgeCoreTest {
 
     @Test
     void nativeSleepRequiresActiveAdminAndConfirmedWeightOff() throws Exception {
-        // Default SleepController.UNSUPPORTED -> unavailable
         assertFalse(core.isNativeSleepAvailable());
         assertFalse(new JSONObject(core.buildHealthJson()).getBoolean("supports_native_sleep"));
         assertNotNull(core.requestNativeSleep());
@@ -314,15 +599,13 @@ class McbBridgeCoreTest {
         assertTrue(core.isNativeSleepAvailable());
         assertTrue(new JSONObject(core.buildHealthJson()).getBoolean("supports_native_sleep"));
 
-        // Engage weight and fail to confirm WEIGHT OFF -> MUST refuse sleep and never call sleepNow()
-        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(25.0, 5.0, 5.0);
         clock.onSleep = () -> clock.advance(250L);
         assertNotNull(core.requestNativeSleep());
         assertEquals(0, sleepCalls.get(), "Must never sleep when WEIGHT OFF is not confirmed");
         assertEquals("FAULT", core.motorState);
         assertTrue(core.weightEnabled);
 
-        // Once 3 fresh post-command racked frames confirm WEIGHT OFF -> sleepNow() runs once
         AtomicInteger racks = new AtomicInteger(0);
         clock.onSleep = () -> {
             if (racks.getAndIncrement() < 3) {
@@ -338,10 +621,9 @@ class McbBridgeCoreTest {
     @Test
     void watchdogDisengagesWhenTelemetryBecomesStaleWhileEngaged() {
         events.clientCount = 1;
-        sendMotorSample(false, 35.0, 35.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(35.0, 5.0, 5.0);
         core.updateHeartbeat();
 
-        // Advance past TELEMETRY_STALE_MS while keeping WS heartbeat fresh
         clock.advance(McbBridgeCore.TELEMETRY_STALE_MS + 100);
         core.updateHeartbeat();
         core.runSafetyWatchdogTick();
@@ -351,16 +633,14 @@ class McbBridgeCoreTest {
 
     @Test
     void acceptedEngageMarksPendingEngageUntilFreshSampleResolves() throws Exception {
-        assertNull(core.setTargetWeight(30.0, "standard", 0, true));
+        assertTrue(core.setTargetWeight(30.0, "standard", 0, true).isOk());
         assertNull(core.enableWeight());
 
-        // Immediately after WEIGHT ON succeeds (before next 0x1024), weight is treated as engaged
         assertTrue(core.isEngaged());
         assertTrue(core.weightEnabled);
-        assertNotNull(core.setTargetWeight(40.0, "standard", 0, false));
-        assertNotNull(core.setAccessory("BAR", false));
+        assertEquals(McbBridgeCore.CODE_ENGAGED, core.setTargetWeight(40.0, "standard", 0, false).code);
+        assertEquals(McbBridgeCore.CODE_ENGAGED, core.setAccessory("BAR", false).code);
 
-        // Second toggleWeight() must send WEIGHT OFF (rack_en=1), not WEIGHT ON again
         AtomicInteger racks = new AtomicInteger(0);
         clock.onSleep = () -> {
             if (racks.getAndIncrement() < 3) {
@@ -377,28 +657,31 @@ class McbBridgeCoreTest {
 
     @Test
     void setAccessoryRefusedUnconditionallyWhenStaleUnboundOrFault() {
-        // Stale telemetry -> refused even when requireDisengaged=false
+        // Stale telemetry -> coded LINK_LOST even when requireDisengaged=false
         clock.advance(McbBridgeCore.TELEMETRY_STALE_MS + 50);
-        assertNotNull(core.setAccessory("BAR", false));
+        McbBridgeCore.CommandResult staleRes = core.setAccessory("BAR", false);
+        assertFalse(staleRes.isOk());
+        assertEquals(McbBridgeCore.CODE_LINK_LOST, staleRes.code);
         assertEquals("HANDLES", core.activeAccessory);
 
         // Fresh telemetry + FAULT -> refused even when requireDisengaged=false
         sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
         core.motorState = "FAULT";
-        assertNotNull(core.setAccessory("BAR", false));
+        assertFalse(core.setAccessory("BAR", false).isOk());
         assertEquals("HANDLES", core.activeAccessory);
 
-        // Fresh telemetry + IDLE + unbound -> refused
+        // Fresh telemetry + IDLE + unbound -> coded LINK_LOST
         core.motorState = "IDLE_WEIGHT_OFF";
         transport.bound.set(false);
-        assertNotNull(core.setAccessory("BAR", false));
+        McbBridgeCore.CommandResult unboundRes = core.setAccessory("BAR", false);
+        assertFalse(unboundRes.isOk());
+        assertEquals(McbBridgeCore.CODE_LINK_LOST, unboundRes.code);
         assertEquals("HANDLES", core.activeAccessory);
     }
 
     @Test
     void missingOrNonBooleanIsRackedNeverAdvancesFreshnessOrConfirmsWeightOff() {
-        // Engage weight, then deliver malformed 0x1024 frames missing is_racked or with string "true"
-        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(25.0, 5.0, 5.0);
         clock.onSleep = () -> {
             core.handleMcbMessage("{\"msgtype\":4132,\"body\":{}}");
             core.handleMcbMessage("{\"msgtype\":4132,\"body\":{\"is_racked\":\"true\"}}");
@@ -414,11 +697,11 @@ class McbBridgeCoreTest {
 
     @Test
     void beginShutdownPreventsSubsequentEngageAndMutation() {
-        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        engageAuthorized(25.0, 5.0, 5.0);
         assertTrue(core.beginShutdown());
         assertNotNull(core.enableWeight());
-        assertNotNull(core.setTargetWeight(20.0, "standard", 0, false));
-        assertNotNull(core.setAccessory("BAR", false));
+        assertFalse(core.setTargetWeight(20.0, "standard", 0, false).isOk());
+        assertFalse(core.setAccessory("BAR", false).isOk());
     }
 
     @Test
@@ -432,7 +715,38 @@ class McbBridgeCoreTest {
         assertFalse(BootReceiver.shouldStartForSlot("_a", "_c"));
     }
 
+    private void engageAuthorized(double appliedLb, double posLIn, double posRIn) {
+        assertNull(core.enableWeight());
+        sendMotorSample(false, appliedLb, appliedLb, 0.0, posLIn, posRIn, 0.0, 0.0, 0);
+    }
+
+    private void sendDeviceInfo(String partNumber, String rev, String fwVersion) {
+        String json = "{"
+                + "\"msgtype\":" + McbBridgeCore.MSG_DEVICE_INFO + ","
+                + "\"body\":{"
+                + "\"part_number\":\"" + partNumber + "\","
+                + "\"hardware_revision\":\"" + rev + "\","
+                + "\"firmware_version\":\"" + fwVersion + "\""
+                + "}}";
+        core.handleMcbMessage(json);
+    }
+
     private void sendMotorSample(
+            boolean isRacked,
+            double totalApplied,
+            double baseApplied,
+            double spotted,
+            double posLIn,
+            double posRIn,
+            double velLIps,
+            double velRIps,
+            int reps
+    ) {
+        sendMotorSampleTo(core, isRacked, totalApplied, baseApplied, spotted, posLIn, posRIn, velLIps, velRIps, reps);
+    }
+
+    private static void sendMotorSampleTo(
+            McbBridgeCore target,
             boolean isRacked,
             double totalApplied,
             double baseApplied,
@@ -456,7 +770,7 @@ class McbBridgeCoreTest {
                 + "\"speed_cable_right_ips\":" + velRIps + ","
                 + "\"rep_count\":" + reps
                 + "}}";
-        core.handleMcbMessage(json);
+        target.handleMcbMessage(json);
     }
 
     private void sendHandleButtonPress() {

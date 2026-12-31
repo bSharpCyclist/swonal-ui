@@ -2,8 +2,12 @@ package com.swonal.mcbbridge;
 
 import org.json.JSONObject;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -16,16 +20,19 @@ import java.util.concurrent.atomic.AtomicLong;
  * so every invariant is deterministically unit-tested on the JVM:
  * <ul>
  *   <li>Resistance bounds: 5.0..125.0 lb per cable (Tonal 2), including mode extra load.</li>
+ *   <li>Strict allowlists for attachment names and profile modes (standard + 6 composite modes).</li>
+ *   <li>Honest hardware/firmware verification from {@code 0x1022} before allowing engages or loads.</li>
  *   <li>Unconditional WEIGHT OFF ({@code msgtype=4136, rack_en=1}), confirmed only after
- *       {@link #DISENGAGE_SETTLE_SAMPLES} consecutive fresh {@code 0x1024} frames reporting
- *       {@code is_racked=true} arriving after the command was transmitted.</li>
+ *       {@link #DISENGAGE_SETTLE_SAMPLES} consecutive fresh {@code 0x1024} frames with explicit
+ *       boolean {@code is_racked=true} arriving after the command was transmitted.</li>
  *   <li>Never clears {@code FAULT} or reports {@code IDLE_WEIGHT_OFF} when disengage is
- *       unconfirmed or interrupted; stays in {@code FAULT} with {@code weightEnabled=true}.</li>
- *   <li>Refuses weight/mode/accessory mutations while weight is engaged, in {@code FAULT},
- *       or while telemetry is stale/unbound.</li>
- *   <li>Monotonic-clock watchdogs: 5 s heartbeat timeout, WebSocket client loss disengage,
- *       and BAR tilt cutout ({@code >= 35 cm} cable delta for {@code >= 250 ms}).</li>
- *   <li>Smart Handle button hold enforcement: holds block engaging from OFF, never WEIGHT OFF.</li>
+ *       unconfirmed or interrupted; retries WEIGHT OFF every 2 s while engaged in {@code FAULT},
+ *       and always sends a deliberate WEIGHT OFF on Binder connect/reconnect.</li>
+ *   <li>Monotonic-clock watchdogs: stale telemetry disengage, 5 s heartbeat timeout, WebSocket
+ *       client loss disengage, 45 s stationary inactivity cutoff, BAR tilt cutout
+ *       ({@code >= 35 cm} for {@code >= 250 ms}), and uncommanded-engage guard (correlated with
+ *       legitimate non-held Smart Handle/Bar presses, immediately disengaging held/FAULT presses
+ *       regardless of {@code 0x1024}/{@code 0x2003} arrival order).</li>
  * </ul>
  */
 public class McbBridgeCore {
@@ -47,11 +54,70 @@ public class McbBridgeCore {
     public static final double MAX_WEIGHT_LB = 125.0;
     public static final long TELEMETRY_STALE_MS = 1500L;
     public static final long HEARTBEAT_TIMEOUT_MS = 5000L;
+    public static final long INACTIVITY_CUTOFF_MS = 45_000L;
+    public static final double INACTIVITY_MOVE_THRESHOLD_CM = 2.0;
+    public static final double INACTIVITY_VEL_THRESHOLD_CM_S = 2.0;
     public static final double BAR_TILT_DELTA_CM = 35.0;
     public static final long BAR_TILT_DWELL_MS = 250L;
     public static final long DISENGAGE_CONFIRM_TIMEOUT_MS = 1500L;
     public static final int DISENGAGE_SETTLE_SAMPLES = 3;
     public static final long BUTTON_DEBOUNCE_MS = 400L;
+    public static final long HANDLE_PRESS_CORRELATION_MS = 600L;
+    public static final long ENABLE_ENGAGE_CORRELATION_MS = 1500L;
+    public static final long UNCOMMANDED_LATCH_GRACE_MS = 500L;
+    public static final long FAULT_RETRY_INTERVAL_MS = 2000L;
+
+    public static final String CODE_ENGAGED = "ENGAGED";
+    public static final String CODE_LINK_LOST = "LINK_LOST";
+
+    public static final Set<String> VALID_ACCESSORIES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("HANDLES", "BAR", "ROPE", "ANKLE_STRAPS", "BODYWEIGHT"))
+    );
+
+    public static final Set<String> VALID_PROFILES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "standard",
+                    "eccentric",
+                    "chains",
+                    "spotter",
+                    "burnout",
+                    "smart_flex",
+                    "eccentric+spotter",
+                    "eccentric+burnout",
+                    "chains+spotter",
+                    "chains+burnout",
+                    "smart_flex+spotter",
+                    "smart_flex+burnout"
+            ))
+    );
+
+    public static final Set<String> VERIFIED_TONAL2_FIRMWARES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("2.2.0.0", "2.3.2.0"))
+    );
+
+    public static final class CommandResult {
+        public static final CommandResult OK = new CommandResult(null, null);
+
+        public final String code;
+        public final String message;
+
+        private CommandResult(String code, String message) {
+            this.code = code;
+            this.message = message;
+        }
+
+        public boolean isOk() {
+            return message == null;
+        }
+
+        public static CommandResult refused(String code, String message) {
+            return new CommandResult(code, message);
+        }
+
+        public static CommandResult error(String message) {
+            return new CommandResult(null, message);
+        }
+    }
 
     public interface Transport {
         boolean isBound();
@@ -140,21 +206,34 @@ public class McbBridgeCore {
     public volatile int angleRight = 1;
     public volatile int repCount = 0;
 
-    // Echo & device info diagnostics
-    public volatile String mcbBoardPart = "500-0131";
-    public volatile String mcbBoardRev = "003";
-    public volatile String mcbFirmwareVersion = "2.2.0.0";
+    // Board & firmware verification (populated strictly from 0x1022 announcement)
+    public volatile String mcbBoardPart = null;
+    public volatile String mcbBoardRev = null;
+    public volatile String mcbFirmwareVersion = null;
+    public volatile String firmwareVerifiedBy = "none";
+    public volatile String firmwareProblem = "Waiting for motor board announcement (0x1022)";
+    public volatile String machineModelSource = "bridge";
     public volatile double echoedBaseWeightLb = -1.0;
     public volatile int echoedControlMode = -1;
     public volatile String profileEchoState = "unknown";
 
-    // Safety timers & disengage confirmation state
+    // Safety timers, engagement provenance & disengage confirmation state
     private volatile long barTiltStartElapsedMs = -1L;
     private volatile long lastButtonPressElapsedMs = -BUTTON_DEBOUNCE_MS;
+    private volatile long lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+    private volatile long lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+    private volatile long uncommandedEngageSinceElapsedMs = -1L;
+    private volatile long lastFaultRetryElapsedMs = -FAULT_RETRY_INTERVAL_MS - 1L;
+    private volatile boolean hasActivityBaseline = false;
+    private volatile double lastActivityLeftCm = 0.0;
+    private volatile double lastActivityRightCm = 0.0;
+    private volatile long lastCableActivityElapsedMs = -1L;
+
     private final AtomicBoolean watchdogDisengageInFlight = new AtomicBoolean(false);
     private final AtomicBoolean disengageInFlight = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private volatile boolean pendingEngage = false;
+    private volatile boolean commandedEngaged = false;
     private final AtomicLong engageSeqAtSend = new AtomicLong(0L);
     private final AtomicLong disengageMinSeq = new AtomicLong(0L);
     private final AtomicInteger consecutiveRackedAfterSend = new AtomicInteger(0);
@@ -176,6 +255,10 @@ public class McbBridgeCore {
 
     public boolean isNativeSleepAvailable() {
         return sleepController.isNativeSleepAvailable();
+    }
+
+    public boolean isFirmwareVerified() {
+        return "announcement".equals(firmwareVerifiedBy) && firmwareProblem == null;
     }
 
     /**
@@ -216,8 +299,33 @@ public class McbBridgeCore {
         lastBindError = error == null ? "" : error;
     }
 
+    /**
+     * Called whenever the Binder connection and listener registration come up (initial connect or
+     * reconnect after a drop). Sends a deliberate fail-safe WEIGHT OFF so resistance can never
+     * silently remain engaged across a service restart or link interruption.
+     */
+    public void onTransportConnected() {
+        commandedEngaged = false;
+        pendingEngage = false;
+        lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+        lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+        uncommandedEngageSinceElapsedMs = -1L;
+        resetInactivityTracking();
+        log.info("RiptMcbService connected — scheduling deliberate bring-up WEIGHT OFF");
+        triggerAsyncSafetyDisengage(
+                "RECONNECT_DISENGAGE",
+                "Deliberate WEIGHT OFF on MCB service connect/reconnect"
+        );
+    }
+
     public void onTransportDisconnected() {
         boolean possiblyEngaged = isWeightPossiblyOn();
+        commandedEngaged = false;
+        pendingEngage = false;
+        lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+        lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+        uncommandedEngageSinceElapsedMs = -1L;
+        resetInactivityTracking();
         motorState = "FAULT";
         if (possiblyEngaged) {
             weightEnabled = true;
@@ -254,6 +362,8 @@ public class McbBridgeCore {
     public boolean beginShutdown() {
         synchronized (cmdLock) {
             shuttingDown.set(true);
+            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+            lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
             return isWeightPossiblyOn();
         }
     }
@@ -276,13 +386,48 @@ public class McbBridgeCore {
         return offTonalStepHeld || stepLoadHold || isAccessoryPending();
     }
 
+    private void resetInactivityTracking() {
+        hasActivityBaseline = false;
+        lastCableActivityElapsedMs = -1L;
+    }
+
     public void runSafetyWatchdogTick() {
         try {
             long now = clock.elapsedRealtimeMs();
             boolean engaged = isEngaged();
             Events ev = events;
 
-            // 1. Stale board telemetry, heartbeat timeout, or WS client loss while weight is engaged
+            // 0. FAULT retry: while in FAULT and board still reports/may be engaged, retry WEIGHT OFF
+            // at a bounded 2 s cadence (leaving FAULT intact until explicitly cleared).
+            if ("FAULT".equals(motorState)) {
+                barTiltStartElapsedMs = -1L;
+                resetInactivityTracking();
+                if ((!lastIsRacked || weightEnabled) && transport.isBound() && isTelemetryFresh()) {
+                    if ((now - lastFaultRetryElapsedMs) >= FAULT_RETRY_INTERVAL_MS) {
+                        lastFaultRetryElapsedMs = now;
+                        triggerAsyncSafetyDisengage(
+                                "FAULT_RETRY",
+                                "Motor board still reports resistance engaged in FAULT; retrying WEIGHT OFF"
+                        );
+                    }
+                }
+                return;
+            }
+
+            // 1. Uncommanded hardware engage guard (after grace window for Smart Handle correlation)
+            if (!lastIsRacked && !commandedEngaged && !pendingEngage && !disengageInFlight.get()) {
+                if (uncommandedEngageSinceElapsedMs >= 0
+                        && (now - uncommandedEngageSinceElapsedMs) >= UNCOMMANDED_LATCH_GRACE_MS) {
+                    uncommandedEngageSinceElapsedMs = -1L;
+                    triggerAsyncSafetyDisengage(
+                            "UNCOMMANDED_HARDWARE_ENGAGE",
+                            "Motor board reported engaged without an authorized command or handle press"
+                    );
+                    return;
+                }
+            }
+
+            // 2. Stale board telemetry, heartbeat timeout, or WS client loss while weight is engaged
             if (engaged) {
                 if (!isTelemetryFresh()) {
                     triggerAsyncSafetyDisengage(
@@ -299,9 +444,23 @@ public class McbBridgeCore {
                     triggerAsyncSafetyDisengage(reason, "Watchdog disengage: " + reason);
                     return;
                 }
+
+                // 3. 45 s stationary-cable inactivity cutoff
+                if (hasActivityBaseline
+                        && lastCableActivityElapsedMs >= 0
+                        && (now - lastCableActivityElapsedMs) >= INACTIVITY_CUTOFF_MS) {
+                    resetInactivityTracking();
+                    triggerAsyncSafetyDisengage(
+                            "INACTIVITY_CUTOFF",
+                            "Inactivity cutoff: cables stationary for 45 s while weight engaged"
+                    );
+                    return;
+                }
+            } else {
+                resetInactivityTracking();
             }
 
-            // 2. BAR tilt cutout (only when accessory == BAR and engaged)
+            // 4. BAR tilt cutout (only when accessory == BAR and engaged)
             if (engaged && "BAR".equals(activeAccessory)) {
                 double deltaCm = Math.abs(leftPosCm - rightPosCm);
                 if (deltaCm >= BAR_TILT_DELTA_CM) {
@@ -383,6 +542,12 @@ public class McbBridgeCore {
      */
     public boolean disableWeightConfirmed(String reason) {
         synchronized (cmdLock) {
+            commandedEngaged = false;
+            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+            lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+            uncommandedEngageSinceElapsedMs = -1L;
+            resetInactivityTracking();
+
             long seqBefore = telemetrySeq.get();
             disengageMinSeq.set(seqBefore);
             consecutiveRackedAfterSend.set(0);
@@ -454,6 +619,9 @@ public class McbBridgeCore {
             if (!transport.isBound() || !isTelemetryFresh()) {
                 return "Motor board link unavailable or telemetry stale";
             }
+            if (!isFirmwareVerified()) {
+                return firmwareProblem != null ? firmwareProblem : "Motor firmware not verified";
+            }
             if ("FAULT".equals(motorState)) {
                 return "Motor is in FAULT state — clear fault before engaging";
             }
@@ -468,7 +636,10 @@ public class McbBridgeCore {
                 if (!ok) return "MCBService rejected WEIGHT ON";
                 // Conservatively treat weight as engaged until a fresh 0x1024 sample resolves it.
                 engageSeqAtSend.set(seqBefore);
+                lastEnableCommandElapsedMs = clock.elapsedRealtimeMs();
                 pendingEngage = true;
+                commandedEngaged = true;
+                uncommandedEngageSinceElapsedMs = -1L;
                 weightEnabled = true;
                 motorState = "ENGAGED";
                 updateHeartbeat();
@@ -489,40 +660,45 @@ public class McbBridgeCore {
         return enableWeight();
     }
 
-    public String setTargetWeight(double weightLb, String profile, int modPct, boolean requireDisengaged) {
+    public CommandResult setTargetWeight(double weightLb, String profile, int modPct, boolean requireDisengaged) {
         if (Double.isNaN(weightLb) || Double.isInfinite(weightLb)) {
-            return "Weight must be finite";
+            return CommandResult.error("Weight must be finite");
         }
         double rounded = round1(weightLb);
         if (rounded < MIN_WEIGHT_LB || rounded > MAX_WEIGHT_LB) {
-            return String.format(
+            return CommandResult.error(String.format(
                     Locale.US,
                     "Weight %.1f lb outside Tonal 2 range (%.1f-%.1f lb)",
                     rounded,
                     MIN_WEIGHT_LB,
                     MAX_WEIGHT_LB
-            );
+            ));
         }
         String normProfile = (profile == null || profile.trim().isEmpty())
                 ? "standard"
                 : profile.trim().toLowerCase(Locale.US);
+        if (!VALID_PROFILES.contains(normProfile)) {
+            return CommandResult.error("Unsupported profile mode: " + profile);
+        }
         int clampedPct = Math.max(0, Math.min(100, modPct));
 
         synchronized (cmdLock) {
             if (shuttingDown.get()) {
-                return "Bridge is shutting down";
-            }
-            if (requireDisengaged && isWeightPossiblyOn()) {
-                return "Cannot change weight while weight is engaged or telemetry is stale";
-            }
-            if (isEngaged()) {
-                return "Cannot mutate motor profile while weight is engaged";
-            }
-            if ("FAULT".equals(motorState)) {
-                return "Cannot change weight while motor is in FAULT state";
+                return CommandResult.error("Bridge is shutting down");
             }
             if (!transport.isBound() || !isTelemetryFresh()) {
-                return "Motor board link unavailable or telemetry stale";
+                return CommandResult.refused(CODE_LINK_LOST, "Motor board link unavailable or telemetry stale");
+            }
+            if (!isFirmwareVerified()) {
+                return CommandResult.error(
+                        firmwareProblem != null ? firmwareProblem : "Motor firmware not verified"
+                );
+            }
+            if (isEngaged()) {
+                return CommandResult.refused(CODE_ENGAGED, "Cannot change weight while weight is engaged");
+            }
+            if ("FAULT".equals(motorState)) {
+                return CommandResult.error("Cannot change weight while motor is in FAULT state");
             }
 
             double prevWeight = targetWeightLb;
@@ -539,36 +715,51 @@ public class McbBridgeCore {
                 targetWeightLb = prevWeight;
                 profileMode = prevProfile;
                 modifierPct = prevPct;
-                return err;
+                return CommandResult.error(err);
             }
             notifyTelemetry(true);
-            return null;
+            return CommandResult.OK;
         }
     }
 
-    public String setAccessory(String acc, boolean requireDisengaged) {
-        if (acc == null || acc.trim().isEmpty()) return "Invalid accessory";
+    public CommandResult setAccessory(String acc, boolean requireDisengaged) {
+        if (acc == null || acc.trim().isEmpty()) {
+            return CommandResult.error("Invalid accessory");
+        }
         String norm = acc.trim().toUpperCase(Locale.US);
+        if (!VALID_ACCESSORIES.contains(norm)) {
+            return CommandResult.error("Unsupported accessory: " + acc);
+        }
         synchronized (cmdLock) {
             if (shuttingDown.get()) {
-                return "Bridge is shutting down";
-            }
-            if (requireDisengaged && isWeightPossiblyOn()) {
-                return "Cannot change accessory while weight is engaged or telemetry is stale";
-            }
-            if (isEngaged()) {
-                return "Cannot change accessory while weight is engaged";
-            }
-            if ("FAULT".equals(motorState)) {
-                return "Cannot change accessory while motor is in FAULT state";
+                return CommandResult.error("Bridge is shutting down");
             }
             if (!transport.isBound() || !isTelemetryFresh()) {
-                return "Motor board link unavailable or telemetry stale";
+                return CommandResult.refused(CODE_LINK_LOST, "Motor board link unavailable or telemetry stale");
+            }
+            if (isEngaged()) {
+                return CommandResult.refused(CODE_ENGAGED, "Cannot change accessory while weight is engaged");
+            }
+            if ("FAULT".equals(motorState)) {
+                return CommandResult.error("Cannot change accessory while motor is in FAULT state");
             }
             activeAccessory = norm;
             notifyTelemetry(true);
-            return null;
+            return CommandResult.OK;
         }
+    }
+
+    public CommandResult setExpectedAccessory(String rawAccessory) {
+        if (rawAccessory == null) {
+            expectedAccessory = null;
+            return CommandResult.OK;
+        }
+        String norm = rawAccessory.trim().toUpperCase(Locale.US);
+        if (!VALID_ACCESSORIES.contains(norm)) {
+            return CommandResult.error("Unsupported expected accessory: " + rawAccessory);
+        }
+        expectedAccessory = norm;
+        return CommandResult.OK;
     }
 
     public boolean clearFault() {
@@ -677,8 +868,9 @@ public class McbBridgeCore {
                     return;
                 }
                 boolean isRacked = (Boolean) rawRacked;
+                long now = clock.elapsedRealtimeMs();
 
-                lastTelemetryElapsedMs.set(clock.elapsedRealtimeMs());
+                lastTelemetryElapsedMs.set(now);
                 long seq = telemetrySeq.incrementAndGet();
 
                 if (pendingEngage && seq > engageSeqAtSend.get()) {
@@ -694,8 +886,8 @@ public class McbBridgeCore {
 
                 lastIsRacked = isRacked;
                 if (isRacked) {
-                    if (seq > disengageMinSeq.get()) {
-                        consecutiveRackedAfterSend.updateAndGet(v -> Math.min(v + 1, 100));
+                    if (seq > disengageMinSeq.get() && consecutiveRackedAfterSend.get() < 100) {
+                        consecutiveRackedAfterSend.incrementAndGet();
                     }
                 } else {
                     consecutiveRackedAfterSend.set(0);
@@ -706,8 +898,20 @@ public class McbBridgeCore {
                 if (engaged) {
                     // Fail-safe: never under-report engaged weight even in FAULT/disengage
                     weightEnabled = true;
-                } else if (!inFaultOrDisengage) {
-                    weightEnabled = false;
+                    if (!inFaultOrDisengage) {
+                        if (commandedEngaged) {
+                            // Consume one-shot enable correlation once board confirms engaged
+                            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+                        } else {
+                            handleUncommandedBoardEngage(now);
+                        }
+                    }
+                } else {
+                    uncommandedEngageSinceElapsedMs = -1L;
+                    if (!inFaultOrDisengage) {
+                        commandedEngaged = false;
+                        weightEnabled = false;
+                    }
                 }
 
                 appliedWeightLb = engaged && !Double.isNaN(applied) ? applied : 0.0;
@@ -727,6 +931,8 @@ public class McbBridgeCore {
                 if (!Double.isNaN(velLIps)) leftVelCmS = velLIps * 2.54;
                 if (!Double.isNaN(velRIps)) rightVelCmS = velRIps * 2.54;
 
+                updateInactivityTracking(now, engaged && !inFaultOrDisengage);
+
                 int rc = body.optInt("rep_count", -1);
                 if (rc >= 0) repCount = rc;
 
@@ -743,11 +949,23 @@ public class McbBridgeCore {
                 notifyTelemetry(true);
 
             } else if (msgCode == MSG_DEVICE_INFO) {
-                String pn = body.optString("part_number", "");
+                String pn = body.optString("part_number", "").trim();
                 if (pn.startsWith("500-01")) {
+                    String rev = body.optString("hardware_revision", "").trim();
+                    String fw = body.optString("firmware_version", "").trim();
                     mcbBoardPart = pn;
-                    mcbBoardRev = body.optString("hardware_revision", mcbBoardRev);
-                    mcbFirmwareVersion = body.optString("firmware_version", mcbFirmwareVersion);
+                    mcbBoardRev = rev.isEmpty() ? null : rev;
+                    mcbFirmwareVersion = fw.isEmpty() ? null : fw;
+                    machineModelSource = "announcement";
+                    if (mcbFirmwareVersion != null && VERIFIED_TONAL2_FIRMWARES.contains(mcbFirmwareVersion)) {
+                        firmwareVerifiedBy = "announcement";
+                        firmwareProblem = null;
+                    } else {
+                        firmwareVerifiedBy = "none";
+                        firmwareProblem = "Unverified Tonal 2 motor firmware: "
+                                + (mcbFirmwareVersion != null ? mcbFirmwareVersion : "unknown");
+                        log.warn(firmwareProblem);
+                    }
                 }
 
             } else if (msgCode == MSG_CART_POSITION) {
@@ -779,23 +997,132 @@ public class McbBridgeCore {
                     long now = clock.elapsedRealtimeMs();
                     if (now - lastButtonPressElapsedMs >= BUTTON_DEBOUNCE_MS) {
                         lastButtonPressElapsedMs = now;
-                        boolean currentlyEngaged = isEngaged();
-                        if (!currentlyEngaged && isButtonEngageHeld()) {
-                            String reason = offTonalStepHeld ? "OFF_TONAL_STEP"
-                                    : (stepLoadHold ? "STEP_LOAD_PENDING" : "ACCESSORY_PENDING");
-                            triggerAsyncSafetyDisengage(reason, "Smart Handle press refused (" + reason + ")");
-                            // Do NOT forward toggle_weight while held and disengaged
-                            return;
-                        }
-                        Events ev = events;
-                        if (ev != null) {
-                            ev.onHandleEvent("toggle_weight", body);
-                        }
+                        handleBleButtonDown(now, body);
                     }
                 }
             }
         } catch (Throwable t) {
             log.warn("Failed parsing MCB JSON: " + t.getMessage());
+        }
+    }
+
+    private void handleUncommandedBoardEngage(long now) {
+        Events ev = events;
+        // Immediate disengage when engages are prohibited (active hold, unverified firmware,
+        // shutting down, or no connected WS client) — handles the case where 0x1024 arrives
+        // before 0x2003 on a held Smart Handle / Bar press.
+        if (shuttingDown.get()) {
+            triggerAsyncSafetyDisengage("SHUTDOWN_DISENGAGE", "Board engaged during shutdown");
+            return;
+        }
+        if (!isFirmwareVerified()) {
+            triggerAsyncSafetyDisengage(
+                    "UNVERIFIED_FIRMWARE",
+                    firmwareProblem != null ? firmwareProblem : "Board engaged on unverified firmware"
+            );
+            return;
+        }
+        if (isButtonEngageHeld()) {
+            String reason = activeHoldReason();
+            triggerAsyncSafetyDisengage(reason, "Engaged while button hold active (" + reason + ")");
+            return;
+        }
+        if (ev == null || ev.activeClientCount() == 0) {
+            triggerAsyncSafetyDisengage("WS_CLIENT_LOST", "Board engaged with no WebSocket clients connected");
+            return;
+        }
+        // Correlate with an authorized enableWeight() command (handles in-flight is_racked=true
+        // frames arriving before MCB finishes engaging) or an authorized Smart Handle/Bar press.
+        if (lastEnableCommandElapsedMs >= 0
+                && (now - lastEnableCommandElapsedMs) <= ENABLE_ENGAGE_CORRELATION_MS) {
+            commandedEngaged = true;
+            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+            uncommandedEngageSinceElapsedMs = -1L;
+            updateHeartbeat();
+            return;
+        }
+        if (lastAllowedHandlePressElapsedMs >= 0
+                && (now - lastAllowedHandlePressElapsedMs) <= HANDLE_PRESS_CORRELATION_MS) {
+            commandedEngaged = true;
+            lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+            uncommandedEngageSinceElapsedMs = -1L;
+            updateHeartbeat();
+            return;
+        }
+        // Otherwise wait UNCOMMANDED_LATCH_GRACE_MS for a trailing 0x2003 before disengaging.
+        if (uncommandedEngageSinceElapsedMs < 0) {
+            uncommandedEngageSinceElapsedMs = now;
+        }
+    }
+
+    private void handleBleButtonDown(long now, JSONObject body) {
+        Events ev = events;
+        // Weight was already legitimately engaged -> this press turns WEIGHT OFF; never held.
+        if (commandedEngaged && isEngaged()) {
+            if (ev != null) ev.onHandleEvent("toggle_weight", body);
+            return;
+        }
+
+        boolean noClients = (ev == null || ev.activeClientCount() == 0);
+        // Otherwise this press is attempting to engage (or arrived right after firmware engaged).
+        if (shuttingDown.get()
+                || "FAULT".equals(motorState)
+                || !isFirmwareVerified()
+                || isButtonEngageHeld()
+                || noClients) {
+            String reason;
+            if (shuttingDown.get()) reason = "SHUTDOWN_DISENGAGE";
+            else if ("FAULT".equals(motorState)) reason = "FAULT_ENGAGE_REFUSED";
+            else if (!isFirmwareVerified()) reason = "UNVERIFIED_FIRMWARE";
+            else if (isButtonEngageHeld()) reason = activeHoldReason();
+            else reason = "WS_CLIENT_LOST";
+            triggerAsyncSafetyDisengage(reason, "Smart Handle/Bar press refused (" + reason + ")");
+            return;
+        }
+
+        // If firmware already flipped is_racked=false just before this 0x2003 arrived, adopt it now.
+        if (!lastIsRacked
+                && !commandedEngaged
+                && uncommandedEngageSinceElapsedMs >= 0
+                && (now - uncommandedEngageSinceElapsedMs) <= HANDLE_PRESS_CORRELATION_MS) {
+            commandedEngaged = true;
+            lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+            uncommandedEngageSinceElapsedMs = -1L;
+            updateHeartbeat();
+        } else {
+            lastAllowedHandlePressElapsedMs = now;
+        }
+        if (ev != null) {
+            ev.onHandleEvent("toggle_weight", body);
+        }
+    }
+
+    private String activeHoldReason() {
+        if (offTonalStepHeld) return "OFF_TONAL_STEP";
+        if (stepLoadHold) return "STEP_LOAD_PENDING";
+        return "ACCESSORY_PENDING";
+    }
+
+    private void updateInactivityTracking(long now, boolean activeEngaged) {
+        if (!activeEngaged) {
+            resetInactivityTracking();
+            return;
+        }
+        if (!hasActivityBaseline) {
+            lastActivityLeftCm = leftPosCm;
+            lastActivityRightCm = rightPosCm;
+            hasActivityBaseline = true;
+            lastCableActivityElapsedMs = now;
+            return;
+        }
+        boolean moved = Math.abs(leftPosCm - lastActivityLeftCm) >= INACTIVITY_MOVE_THRESHOLD_CM
+                || Math.abs(rightPosCm - lastActivityRightCm) >= INACTIVITY_MOVE_THRESHOLD_CM
+                || Math.abs(leftVelCmS) >= INACTIVITY_VEL_THRESHOLD_CM_S
+                || Math.abs(rightVelCmS) >= INACTIVITY_VEL_THRESHOLD_CM_S;
+        if (moved) {
+            lastActivityLeftCm = leftPosCm;
+            lastActivityRightCm = rightPosCm;
+            lastCableActivityElapsedMs = now;
         }
     }
 
@@ -831,12 +1158,16 @@ public class McbBridgeCore {
             h.put("maximum_resistance_lb", MAX_WEIGHT_LB);
             h.put("weight_is_per_cable", true);
             h.put("machine_model", "tonal2");
-            h.put("machine_model_source", "serial");
+            h.put("machine_model_source", machineModelSource);
             h.put("model_max_per_cable_lb", MAX_WEIGHT_LB);
             h.put("experimental_modes_enabled", false);
-            h.put("firmware_verified", "announcement");
-            h.put("firmware_version", mcbFirmwareVersion);
-            h.put("board", mcbBoardPart + "_rev" + mcbBoardRev);
+            h.put("firmware_verified_by", firmwareVerifiedBy);
+            h.put("firmware_problem", firmwareProblem == null ? JSONObject.NULL : firmwareProblem);
+            h.put("firmware_version", mcbFirmwareVersion == null ? JSONObject.NULL : mcbFirmwareVersion);
+            String boardLabel = (mcbBoardPart != null && mcbBoardRev != null)
+                    ? (mcbBoardPart + "_rev" + mcbBoardRev)
+                    : mcbBoardPart;
+            h.put("board", boardLabel == null ? JSONObject.NULL : boardLabel);
             h.put("profile_echo", new JSONObject()
                     .put("state", profileEchoState)
                     .put("echoed_base_weight_lb", echoedBaseWeightLb)
@@ -916,6 +1247,9 @@ public class McbBridgeCore {
             d.put("motor_state", motorState);
             d.put("weight_enabled", weightEnabled);
             d.put("last_is_racked", lastIsRacked);
+            d.put("commanded_engaged", commandedEngaged);
+            d.put("firmware_verified_by", firmwareVerifiedBy);
+            d.put("firmware_version", mcbFirmwareVersion == null ? JSONObject.NULL : mcbFirmwareVersion);
             d.put("target_weight_lb", targetWeightLb);
             d.put("echoed_base_weight_lb", echoedBaseWeightLb);
             d.put("profile_echo_state", profileEchoState);

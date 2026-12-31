@@ -149,7 +149,10 @@ public class McbBridgeService extends Service {
             Log.i(TAG, "RiptMcbService.getState() = " + st);
             callAddListener(service);
             listenerRegistered.set(true);
-            if (core != null) core.setLastBindError("");
+            if (core != null) {
+                core.setLastBindError("");
+                core.onTransportConnected();
+            }
             Log.i(TAG, "Registered IRiptMcbServiceListener");
         } catch (Throwable t) {
             listenerRegistered.set(false);

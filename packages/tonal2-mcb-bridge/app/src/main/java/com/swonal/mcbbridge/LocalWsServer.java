@@ -390,9 +390,9 @@ public class LocalWsServer {
                 String profile = data.optString("profile", "standard");
                 int modPct = data.optInt("modifier_pct", 0);
                 boolean reqDis = data.optBoolean("require_disengaged", false);
-                String err = core.setTargetWeight(w, profile, modPct, reqDis);
-                if (err != null) {
-                    client.sendText(errorJson(type, err));
+                McbBridgeCore.CommandResult res = core.setTargetWeight(w, profile, modPct, reqDis);
+                if (!res.isOk()) {
+                    client.sendText(errorJson(type, res.code, res.message));
                 } else if (reqDis) {
                     sendLoadApplied(client, type, data);
                 }
@@ -400,33 +400,47 @@ public class LocalWsServer {
             } else if ("set_accessory".equals(type)) {
                 String acc = data.optString("accessory", "");
                 boolean reqDis = data.optBoolean("require_disengaged", false);
-                String err = core.setAccessory(acc, reqDis);
-                if (err != null) {
-                    client.sendText(errorJson(type, err));
+                McbBridgeCore.CommandResult res = core.setAccessory(acc, reqDis);
+                if (!res.isOk()) {
+                    client.sendText(errorJson(type, res.code, res.message));
                 } else if (reqDis) {
                     sendLoadApplied(client, type, data);
                 }
 
             } else if ("expect_accessory".equals(type)) {
-                if (data.isNull("accessory")) {
-                    core.expectedAccessory = null;
+                String rawExpected = data.isNull("accessory") ? null : data.optString("accessory", "");
+                McbBridgeCore.CommandResult res = core.setExpectedAccessory(rawExpected);
+                if (!res.isOk()) {
+                    client.sendText(errorJson(type, res.code, res.message));
                 } else {
-                    core.expectedAccessory = data.optString("accessory", "").trim().toUpperCase(Locale.US);
+                    JSONObject reply = new JSONObject();
+                    reply.put("type", "accessory_expectation");
+                    reply.put("accessory", core.activeAccessory);
+                    reply.put("expected_accessory", core.expectedAccessory == null ? JSONObject.NULL : core.expectedAccessory);
+                    reply.put("button_engage_held", core.isButtonEngageHeld());
+                    reply.put("persisted", false);
+                    reply.put("code", "NOT_PERSISTED");
+                    reply.put("message", "Declared, but not saved: a daemon restart will not keep it");
+                    String reqId = data.isNull("request") ? null : data.optString("request", null);
+                    reply.put("request", (reqId != null && !reqId.isEmpty() && reqId.length() <= 64) ? reqId : JSONObject.NULL);
+                    client.sendText(reply.toString());
                 }
-                JSONObject reply = new JSONObject();
-                reply.put("type", "accessory_expectation");
-                reply.put("accessory", core.activeAccessory);
-                reply.put("expected_accessory", core.expectedAccessory == null ? JSONObject.NULL : core.expectedAccessory);
-                reply.put("button_engage_held", core.isButtonEngageHeld());
-                reply.put("persisted", true);
-                reply.put("request", data.isNull("request") ? JSONObject.NULL : data.optString("request", null));
-                client.sendText(reply.toString());
 
             } else if ("hold_button_engage".equals(type)) {
-                core.stepLoadHold = data.optBoolean("held", false);
+                Object held = data.opt("held");
+                if (held instanceof Boolean) {
+                    core.stepLoadHold = (Boolean) held;
+                } else {
+                    client.sendText(errorJson(type, "held must be a boolean"));
+                }
 
             } else if ("off_tonal_step".equals(type)) {
-                core.offTonalStepHeld = data.optBoolean("held", false);
+                Object held = data.opt("held");
+                if (held instanceof Boolean) {
+                    core.offTonalStepHeld = (Boolean) held;
+                } else {
+                    client.sendText(errorJson(type, "held must be a boolean"));
+                }
 
             } else if ("reset_reps".equals(type)) {
                 core.repCount = 0;
@@ -448,12 +462,19 @@ public class LocalWsServer {
     }
 
     private static String errorJson(String command, String message) {
+        return errorJson(command, null, message);
+    }
+
+    private static String errorJson(String command, String code, String message) {
         try {
-            return new JSONObject()
+            JSONObject err = new JSONObject()
                     .put("type", "error")
                     .put("command", command)
-                    .put("message", message)
-                    .toString();
+                    .put("message", message);
+            if (code != null && !code.isEmpty()) {
+                err.put("code", code);
+            }
+            return err.toString();
         } catch (Throwable t) {
             return "{\"type\":\"error\",\"message\":\"Command failed\"}";
         }
