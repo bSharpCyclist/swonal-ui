@@ -166,10 +166,12 @@ public class McbBridgeCore {
     private volatile SleepController sleepController = SleepController.UNSUPPORTED;
 
     private final Object cmdLock = new Object();
+    private final Object telemetryStateLock = new Object();
     private final AtomicInteger mcbState = new AtomicInteger(-1);
     private final AtomicInteger lastStatus = new AtomicInteger(-1);
     private final AtomicLong totalMessages = new AtomicLong(0);
     private final AtomicLong telemetrySeq = new AtomicLong(0);
+    private final AtomicLong weightOffEpoch = new AtomicLong(0);
     private final AtomicLong lastTelemetryElapsedMs = new AtomicLong(-1L);
     private final AtomicLong lastHeartbeatElapsedMs = new AtomicLong(-1L);
     private volatile String lastBindError = "";
@@ -233,8 +235,8 @@ public class McbBridgeCore {
     private final AtomicBoolean disengageInFlight = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private volatile boolean pendingEngage = false;
+    private volatile long pendingEngageSinceElapsedMs = -1L;
     private volatile boolean commandedEngaged = false;
-    private final AtomicLong engageSeqAtSend = new AtomicLong(0L);
     private final AtomicLong disengageMinSeq = new AtomicLong(0L);
     private final AtomicInteger consecutiveRackedAfterSend = new AtomicInteger(0);
 
@@ -305,12 +307,15 @@ public class McbBridgeCore {
      * silently remain engaged across a service restart or link interruption.
      */
     public void onTransportConnected() {
-        commandedEngaged = false;
-        pendingEngage = false;
-        lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
-        lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
-        uncommandedEngageSinceElapsedMs = -1L;
-        resetInactivityTracking();
+        synchronized (telemetryStateLock) {
+            commandedEngaged = false;
+            pendingEngage = false;
+            pendingEngageSinceElapsedMs = -1L;
+            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+            lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+            uncommandedEngageSinceElapsedMs = -1L;
+            resetInactivityTracking();
+        }
         log.info("RiptMcbService connected — scheduling deliberate bring-up WEIGHT OFF");
         triggerAsyncSafetyDisengage(
                 "RECONNECT_DISENGAGE",
@@ -319,16 +324,19 @@ public class McbBridgeCore {
     }
 
     public void onTransportDisconnected() {
-        boolean possiblyEngaged = isWeightPossiblyOn();
-        commandedEngaged = false;
-        pendingEngage = false;
-        lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
-        lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
-        uncommandedEngageSinceElapsedMs = -1L;
-        resetInactivityTracking();
-        motorState = "FAULT";
-        if (possiblyEngaged) {
-            weightEnabled = true;
+        synchronized (telemetryStateLock) {
+            boolean possiblyEngaged = isWeightPossiblyOn();
+            commandedEngaged = false;
+            pendingEngage = false;
+            pendingEngageSinceElapsedMs = -1L;
+            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+            lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+            uncommandedEngageSinceElapsedMs = -1L;
+            resetInactivityTracking();
+            motorState = "FAULT";
+            if (possiblyEngaged) {
+                weightEnabled = true;
+            }
         }
         log.warn("Disconnected from RiptMcbService -> FAULT (weightEnabled=" + weightEnabled + ")");
         Events ev = events;
@@ -397,24 +405,37 @@ public class McbBridgeCore {
             boolean engaged = isEngaged();
             Events ev = events;
 
-            // 0. FAULT retry: while in FAULT and board still reports/may be engaged, retry WEIGHT OFF
-            // at a bounded 2 s cadence (leaving FAULT intact until explicitly cleared).
+            // 0. FAULT retry: while in FAULT and weight may still be on, retry WEIGHT OFF at a
+            // bounded 2 s cadence whenever bound (fresh telemetry is needed to confirm off, not
+            // to attempt a disengage command), leaving FAULT intact until explicitly cleared.
             if ("FAULT".equals(motorState)) {
                 barTiltStartElapsedMs = -1L;
                 resetInactivityTracking();
-                if ((!lastIsRacked || weightEnabled) && transport.isBound() && isTelemetryFresh()) {
+                if (isWeightPossiblyOn() && transport.isBound()) {
                     if ((now - lastFaultRetryElapsedMs) >= FAULT_RETRY_INTERVAL_MS) {
                         lastFaultRetryElapsedMs = now;
                         triggerAsyncSafetyDisengage(
                                 "FAULT_RETRY",
-                                "Motor board still reports resistance engaged in FAULT; retrying WEIGHT OFF"
+                                "Motor board still reports resistance possibly engaged in FAULT; retrying WEIGHT OFF"
                         );
                     }
                 }
                 return;
             }
 
-            // 1. Uncommanded hardware engage guard (after grace window for Smart Handle correlation)
+            // 1a. Bounded fail-safe disengage if board never reports engaged after enableWeight()
+            if (pendingEngage && !disengageInFlight.get()) {
+                long since = pendingEngageSinceElapsedMs;
+                if (since >= 0 && (now - since) >= ENABLE_ENGAGE_CORRELATION_MS) {
+                    triggerAsyncSafetyDisengage(
+                            "ENGAGE_TIMEOUT",
+                            "Motor board did not report engaged within 1.5 s after WEIGHT ON"
+                    );
+                    return;
+                }
+            }
+
+            // 1b. Uncommanded hardware engage guard (after grace window for Smart Handle correlation)
             if (!lastIsRacked && !commandedEngaged && !pendingEngage && !disengageInFlight.get()) {
                 if (uncommandedEngageSinceElapsedMs >= 0
                         && (now - uncommandedEngageSinceElapsedMs) >= UNCOMMANDED_LATCH_GRACE_MS) {
@@ -542,16 +563,19 @@ public class McbBridgeCore {
      */
     public boolean disableWeightConfirmed(String reason) {
         synchronized (cmdLock) {
-            commandedEngaged = false;
-            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
-            lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
-            uncommandedEngageSinceElapsedMs = -1L;
-            resetInactivityTracking();
-
-            long seqBefore = telemetrySeq.get();
-            disengageMinSeq.set(seqBefore);
-            consecutiveRackedAfterSend.set(0);
-            disengageInFlight.set(true);
+            weightOffEpoch.incrementAndGet();
+            final long seqBefore;
+            synchronized (telemetryStateLock) {
+                commandedEngaged = false;
+                lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+                lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
+                uncommandedEngageSinceElapsedMs = -1L;
+                resetInactivityTracking();
+                seqBefore = telemetrySeq.get();
+                disengageMinSeq.set(seqBefore);
+                consecutiveRackedAfterSend.set(0);
+                disengageInFlight.set(true);
+            }
             try {
                 boolean sent = false;
                 try {
@@ -560,8 +584,10 @@ public class McbBridgeCore {
                     log.error("WEIGHT OFF send failed (" + reason + "): " + t, t);
                 }
                 if (!sent) {
-                    motorState = "FAULT";
-                    weightEnabled = true;
+                    synchronized (telemetryStateLock) {
+                        motorState = "FAULT";
+                        weightEnabled = true;
+                    }
                     notifyTelemetry(true);
                     return false;
                 }
@@ -569,19 +595,26 @@ public class McbBridgeCore {
                 long deadline = clock.elapsedRealtimeMs() + DISENGAGE_CONFIRM_TIMEOUT_MS;
                 boolean interrupted = false;
                 while (clock.elapsedRealtimeMs() < deadline) {
-                    if (telemetrySeq.get() > seqBefore
-                            && lastIsRacked
-                            && consecutiveRackedAfterSend.get() >= DISENGAGE_SETTLE_SAMPLES) {
-                        pendingEngage = false;
-                        weightEnabled = false;
-                        appliedWeightLb = 0.0;
-                        motorBaseWeightLb = 0.0;
-                        spottedWeightLb = 0.0;
-                        if (!"FAULT".equals(motorState)
-                                || "CLEAR_FAULT".equals(reason)
-                                || "CUSTOM_MODE".equals(reason)) {
-                            motorState = "IDLE_WEIGHT_OFF";
+                    boolean confirmed = false;
+                    synchronized (telemetryStateLock) {
+                        if (telemetrySeq.get() > seqBefore
+                                && lastIsRacked
+                                && consecutiveRackedAfterSend.get() >= DISENGAGE_SETTLE_SAMPLES) {
+                            pendingEngage = false;
+                            pendingEngageSinceElapsedMs = -1L;
+                            weightEnabled = false;
+                            appliedWeightLb = 0.0;
+                            motorBaseWeightLb = 0.0;
+                            spottedWeightLb = 0.0;
+                            if (!"FAULT".equals(motorState)
+                                    || "CLEAR_FAULT".equals(reason)
+                                    || "CUSTOM_MODE".equals(reason)) {
+                                motorState = "IDLE_WEIGHT_OFF";
+                            }
+                            confirmed = true;
                         }
+                    }
+                    if (confirmed) {
                         log.info("WEIGHT OFF confirmed by board telemetry (" + reason + ")");
                         notifyTelemetry(true);
                         return true;
@@ -601,18 +634,25 @@ public class McbBridgeCore {
                                 + ") -> FAULT",
                         null
                 );
-                motorState = "FAULT";
-                weightEnabled = true;
+                synchronized (telemetryStateLock) {
+                    motorState = "FAULT";
+                    weightEnabled = true;
+                }
                 notifyTelemetry(true);
                 return false;
             } finally {
                 disengageInFlight.set(false);
+                weightOffEpoch.incrementAndGet();
             }
         }
     }
 
     public String enableWeight() {
+        final long offEpochBeforeLock = weightOffEpoch.get();
         synchronized (cmdLock) {
+            if (weightOffEpoch.get() != offEpochBeforeLock) {
+                return "WEIGHT ON refused: WEIGHT OFF ran while command was waiting";
+            }
             if (shuttingDown.get()) {
                 return "Bridge is shutting down";
             }
@@ -631,17 +671,20 @@ public class McbBridgeCore {
             try {
                 String profErr = sendCurrentProfileLocked();
                 if (profErr != null) return profErr;
-                long seqBefore = telemetrySeq.get();
                 boolean ok = sendRackCommand(false);
                 if (!ok) return "MCBService rejected WEIGHT ON";
-                // Conservatively treat weight as engaged until a fresh 0x1024 sample resolves it.
-                engageSeqAtSend.set(seqBefore);
-                lastEnableCommandElapsedMs = clock.elapsedRealtimeMs();
-                pendingEngage = true;
-                commandedEngaged = true;
-                uncommandedEngageSinceElapsedMs = -1L;
-                weightEnabled = true;
-                motorState = "ENGAGED";
+                // Conservatively treat weight as engaged until a fresh 0x1024 reports engaged,
+                // a confirmed WEIGHT OFF ends it, or ENABLE_ENGAGE_CORRELATION_MS times out.
+                long now = clock.elapsedRealtimeMs();
+                synchronized (telemetryStateLock) {
+                    lastEnableCommandElapsedMs = now;
+                    pendingEngageSinceElapsedMs = now;
+                    pendingEngage = true;
+                    commandedEngaged = true;
+                    uncommandedEngageSinceElapsedMs = -1L;
+                    weightEnabled = true;
+                    motorState = "ENGAGED";
+                }
                 updateHeartbeat();
                 notifyTelemetry(true);
                 return null;
@@ -870,71 +913,81 @@ public class McbBridgeCore {
                 boolean isRacked = (Boolean) rawRacked;
                 long now = clock.elapsedRealtimeMs();
 
-                lastTelemetryElapsedMs.set(now);
-                long seq = telemetrySeq.incrementAndGet();
-
-                if (pendingEngage && seq > engageSeqAtSend.get()) {
-                    pendingEngage = false;
-                }
-
                 double applied = body.optDouble(
                         "total_weight_applied_lbs",
                         body.optDouble("base_weight_applied_lbs", 0.0)
                 );
                 double baseApplied = body.optDouble("base_weight_applied_lbs", 0.0);
                 double spotted = body.optDouble("spotted_weight_applied_lbs", 0.0);
-
-                lastIsRacked = isRacked;
-                if (isRacked) {
-                    if (seq > disengageMinSeq.get() && consecutiveRackedAfterSend.get() < 100) {
-                        consecutiveRackedAfterSend.incrementAndGet();
-                    }
-                } else {
-                    consecutiveRackedAfterSend.set(0);
-                }
-
-                boolean engaged = !isRacked;
-                boolean inFaultOrDisengage = disengageInFlight.get() || "FAULT".equals(motorState);
-                if (engaged) {
-                    // Fail-safe: never under-report engaged weight even in FAULT/disengage
-                    weightEnabled = true;
-                    if (!inFaultOrDisengage) {
-                        if (commandedEngaged) {
-                            // Consume one-shot enable correlation once board confirms engaged
-                            lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
-                        } else {
-                            handleUncommandedBoardEngage(now);
-                        }
-                    }
-                } else {
-                    uncommandedEngageSinceElapsedMs = -1L;
-                    if (!inFaultOrDisengage) {
-                        commandedEngaged = false;
-                        weightEnabled = false;
-                    }
-                }
-
-                appliedWeightLb = engaged && !Double.isNaN(applied) ? applied : 0.0;
-                motorBaseWeightLb = engaged && !Double.isNaN(baseApplied) ? baseApplied : 0.0;
-                spottedWeightLb = engaged && !Double.isNaN(spotted) ? spotted : 0.0;
-
-                if (!inFaultOrDisengage) {
-                    motorState = engaged ? "ENGAGED" : "IDLE_WEIGHT_OFF";
-                }
-
                 double posLIn = body.optDouble("position_cable_left_in", Double.NaN);
                 double posRIn = body.optDouble("position_cable_right_in", Double.NaN);
                 double velLIps = body.optDouble("speed_cable_left_ips", Double.NaN);
                 double velRIps = body.optDouble("speed_cable_right_ips", Double.NaN);
-                if (!Double.isNaN(posLIn)) leftPosCm = posLIn * 2.54;
-                if (!Double.isNaN(posRIn)) rightPosCm = posRIn * 2.54;
-                if (!Double.isNaN(velLIps)) leftVelCmS = velLIps * 2.54;
-                if (!Double.isNaN(velRIps)) rightVelCmS = velRIps * 2.54;
-
-                updateInactivityTracking(now, engaged && !inFaultOrDisengage);
-
                 int rc = body.optInt("rep_count", -1);
-                if (rc >= 0) repCount = rc;
+
+                boolean shouldCheckUncommanded = false;
+                synchronized (telemetryStateLock) {
+                    lastTelemetryElapsedMs.set(now);
+                    long seq = telemetrySeq.incrementAndGet();
+
+                    lastIsRacked = isRacked;
+                    if (isRacked) {
+                        if (seq > disengageMinSeq.get() && consecutiveRackedAfterSend.get() < 100) {
+                            consecutiveRackedAfterSend.incrementAndGet();
+                        }
+                    } else {
+                        consecutiveRackedAfterSend.set(0);
+                    }
+
+                    boolean engaged = !isRacked;
+                    boolean inFaultOrDisengage = disengageInFlight.get() || "FAULT".equals(motorState);
+                    if (engaged) {
+                        // Board confirmed engaged -> resolve pendingEngage and fail-safe report weightEnabled=true
+                        pendingEngage = false;
+                        pendingEngageSinceElapsedMs = -1L;
+                        weightEnabled = true;
+                        if (!inFaultOrDisengage) {
+                            motorState = "ENGAGED";
+                            if (commandedEngaged) {
+                                // Consume one-shot enable correlation once board confirms engaged
+                                lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
+                            } else {
+                                shouldCheckUncommanded = true;
+                            }
+                        }
+                    } else {
+                        uncommandedEngageSinceElapsedMs = -1L;
+                        if (!inFaultOrDisengage) {
+                            if (pendingEngage) {
+                                // In-flight racked frame before motor reacts to enableWeight():
+                                // keep engaged state until board engages, WEIGHT OFF confirms, or timeout fires.
+                                weightEnabled = true;
+                                motorState = "ENGAGED";
+                            } else {
+                                commandedEngaged = false;
+                                weightEnabled = false;
+                                motorState = "IDLE_WEIGHT_OFF";
+                            }
+                        }
+                    }
+
+                    appliedWeightLb = engaged && !Double.isNaN(applied) ? applied : 0.0;
+                    motorBaseWeightLb = engaged && !Double.isNaN(baseApplied) ? baseApplied : 0.0;
+                    spottedWeightLb = engaged && !Double.isNaN(spotted) ? spotted : 0.0;
+
+                    if (!Double.isNaN(posLIn)) leftPosCm = posLIn * 2.54;
+                    if (!Double.isNaN(posRIn)) rightPosCm = posRIn * 2.54;
+                    if (!Double.isNaN(velLIps)) leftVelCmS = velLIps * 2.54;
+                    if (!Double.isNaN(velRIps)) rightVelCmS = velRIps * 2.54;
+
+                    updateInactivityTracking(now, engaged && !inFaultOrDisengage);
+
+                    if (rc >= 0) repCount = rc;
+                }
+
+                if (shouldCheckUncommanded) {
+                    handleUncommandedBoardEngage(now);
+                }
 
                 notifyTelemetry(false);
 
@@ -1022,23 +1075,27 @@ public class McbBridgeCore {
             );
             return;
         }
-        if (isButtonEngageHeld()) {
-            String reason = activeHoldReason();
-            triggerAsyncSafetyDisengage(reason, "Engaged while button hold active (" + reason + ")");
+        if (offTonalStepHeld) {
+            triggerAsyncSafetyDisengage("OFF_TONAL_STEP", "Board engaged during off-Tonal step");
             return;
         }
         if (ev == null || ev.activeClientCount() == 0) {
             triggerAsyncSafetyDisengage("WS_CLIENT_LOST", "Board engaged with no WebSocket clients connected");
             return;
         }
-        // Correlate with an authorized enableWeight() command (handles in-flight is_racked=true
-        // frames arriving before MCB finishes engaging) or an authorized Smart Handle/Bar press.
+        // Correlate with an authorized on-screen enableWeight() command BEFORE checking
+        // step_load_hold / expected_accessory (those two only hold Smart Handle/Bar buttons).
         if (lastEnableCommandElapsedMs >= 0
                 && (now - lastEnableCommandElapsedMs) <= ENABLE_ENGAGE_CORRELATION_MS) {
             commandedEngaged = true;
             lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
             uncommandedEngageSinceElapsedMs = -1L;
             updateHeartbeat();
+            return;
+        }
+        if (isButtonEngageHeld()) {
+            String reason = activeHoldReason();
+            triggerAsyncSafetyDisengage(reason, "Engaged while button hold active (" + reason + ")");
             return;
         }
         if (lastAllowedHandlePressElapsedMs >= 0

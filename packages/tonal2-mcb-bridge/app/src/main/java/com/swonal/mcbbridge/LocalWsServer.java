@@ -243,7 +243,12 @@ public class LocalWsServer {
 
             String body;
             int code = 200;
-            if ("/health".equals(path)) {
+            if ("POST".equalsIgnoreCase(method) && origin != null && !origin.isEmpty()) {
+                // Reject cross-origin browser POSTs (CSRF defense); native kiosk sends no Origin.
+                code = 403;
+                body = "{\"detail\":\"Cross-origin HTTP control requests are not permitted\"}";
+                log.warn("Rejected browser-originated HTTP POST to " + path + " (Origin=" + origin + ")");
+            } else if ("/health".equals(path)) {
                 body = core.buildHealthJson();
             } else if ("/debug/mcb".equals(path)) {
                 body = core.buildDebugMcbJson();
@@ -585,10 +590,10 @@ public class LocalWsServer {
             QueuedFrame frame = new QueuedFrame(opcode, data, droppable);
             if (outQueue.offer(frame)) return;
             if (droppable) {
-                // Telemetry frame under backpressure: drop oldest telemetry frame if present, else skip.
+                // Telemetry frame under backpressure: remove the exact checked telemetry frame by
+                // identity so a concurrent writer pop can never cause a safety/control frame to be dropped.
                 QueuedFrame head = outQueue.peek();
-                if (head != null && head.droppable) {
-                    outQueue.poll();
+                if (head != null && head.droppable && outQueue.remove(head)) {
                     outQueue.offer(frame);
                 }
                 return;

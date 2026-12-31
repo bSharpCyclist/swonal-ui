@@ -179,6 +179,23 @@ class LocalWsServerTest {
         assertEquals(503, sleepUnconfirmed.code);
         assertTrue(!sleepCalled.get());
         autoConfirmRack.set(true);
+
+        // Browser cross-origin POSTs to control endpoints must be rejected with 403 Forbidden
+        sleepCalled.set(false);
+        for (String postPath : new String[]{
+                "/api/motor/disable",
+                "/api/motor/clear-fault",
+                "/api/mode/custom",
+                "/api/power/sleep",
+                "/api/mock/ble-event"
+        }) {
+            String respHeaders = rawHttpPostWithOrigin(postPath, "{}", "https://evil.example");
+            assertTrue(
+                    respHeaders.contains("403"),
+                    "Expected 403 for cross-origin POST to " + postPath + ", got: " + respHeaders
+            );
+        }
+        assertFalse(sleepCalled.get(), "Cross-origin POST /api/power/sleep must not invoke sleepNow()");
     }
 
     @Test
@@ -289,6 +306,25 @@ class LocalWsServerTest {
 
         assertTrue(disengageLatch.await(3, TimeUnit.SECONDS), "Expected WS_DISCONNECT safety disengage");
         assertEquals("WS_DISCONNECT", lastDisengageReason.get());
+    }
+
+    private String rawHttpPostWithOrigin(String path, String body, String origin) throws IOException {
+        try (Socket sock = new Socket("127.0.0.1", server.getBoundPort())) {
+            sock.setSoTimeout(3000);
+            OutputStream out = sock.getOutputStream();
+            InputStream in = sock.getInputStream();
+            byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
+            String req = "POST " + path + " HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + server.getBoundPort() + "\r\n"
+                    + "Origin: " + origin + "\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + "Content-Length: " + bodyBytes.length + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(req.getBytes(StandardCharsets.US_ASCII));
+            out.write(bodyBytes);
+            out.flush();
+            return readHttpHeaders(in);
+        }
     }
 
     private HttpResult http(String method, String path, String body) throws IOException {

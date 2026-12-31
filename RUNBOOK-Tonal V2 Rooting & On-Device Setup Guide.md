@@ -482,14 +482,19 @@ adb install -r swonal-kiosk.apk
 # 2. Allow the bridge to launch Swonal Kiosk from boot on Android 10, enable native fan-off sleep,
 #    exempt both from Doze, and disable Swonal Kiosk's non-slot-aware Tonal 1 BootReceiver so ONLY
 #    com.swonal.mcbbridge's slot-aware BootReceiver runs at boot (keeps Stock slot rollback clean).
+#    Note: disabling com.swonal.kiosk/.receiver.BootReceiver also disables Kiosk's
+#    "Keep Wi-Fi ADB enabled on boot" setting; re-enable wireless ADB manually via USB if needed.
 adb shell "su -c 'appops set com.swonal.mcbbridge SYSTEM_ALERT_WINDOW allow'"
 adb shell "su -c 'dpm set-active-admin com.swonal.mcbbridge/.SleepAdminReceiver'"
 adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.mcbbridge'"
 adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.kiosk'"
 adb shell "su -c 'pm disable com.swonal.kiosk/.receiver.BootReceiver'"
 
-# 3. ONLY if your custom rooted slot is _b (skip if your custom slot is _a, which is the default):
+# 3. REQUIRED if your custom rooted slot is _b (skip ONLY if your custom slot is _a, the default).
+#    Skipping this on a _b install leaves the bridge targeting _a, which would launch Swonal over
+#    Stock _a on rollback! Verify with logcat after running: "Saved configured Swonal boot slot: _b".
 # adb shell "su -c 'am start-foreground-service -n com.swonal.mcbbridge/.McbBridgeService --es configure_swonal_slot _b'"
+# adb shell "logcat -d -s SwonalMcbBridge:I | grep 'Saved configured Swonal boot slot'"
 
 # 4. Start the bridge and launch Swonal Kiosk
 adb shell "su -c 'am start-foreground-service --ez launch_kiosk true -n com.swonal.mcbbridge/.McbBridgeService'"
@@ -530,8 +535,8 @@ Because your Stock slot was never modified and no Stock Tonal packages or Device
 
 3. Power off, disconnect USB-C, and power on normally.
    * Stock Tonal boots untouched.
-   * `com.swonal.mcbbridge`'s `BootReceiver` checks `ro.boot.slot_suffix`, sees the Stock slot, and exits immediately as a complete no-op.
-   * Because Phase 6 disabled `com.swonal.kiosk/.receiver.BootReceiver` (leaving boot orchestration solely to our slot-aware bridge), Swonal Kiosk will **not** launch over Stock Tonal on the Stock slot. *(If you skipped that command in Phase 6, run `adb shell "su -c 'pm disable com.swonal.kiosk/.receiver.BootReceiver'"` or `adb uninstall com.swonal.kiosk` before switching back.)*
+   * `com.swonal.mcbbridge`'s `BootReceiver` checks `ro.boot.slot_suffix`, sees the Stock slot, and exits immediately as a complete no-op *(provided `_b` installs ran required Step 3 in Phase 6 and verified `Saved configured Swonal boot slot: _b`; if you are unsure before switching back from a `_b` install, run `adb shell "su -c 'pm disable com.swonal.mcbbridge/.BootReceiver'"` from the custom slot first, and remember to `pm enable` it before booting the custom slot again)*.
+   * Because Phase 6 disabled `com.swonal.kiosk/.receiver.BootReceiver` (leaving boot orchestration solely to our slot-aware bridge), Swonal Kiosk will **not** launch over Stock Tonal on the Stock slot. *(If you skipped that command in Phase 6, run `adb shell "su -c 'pm disable com.swonal.kiosk/.receiver.BootReceiver'"` before switching back — do **not** run `adb uninstall com.swonal.kiosk` unless you have first exported and verified a backup of your Swonal workout database, because uninstalling deletes the app's private database.)*
 
 ---
 

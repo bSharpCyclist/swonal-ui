@@ -327,7 +327,7 @@ public class McbBridgeService extends Service {
         } catch (Throwable ignored) {}
         try {
             if (serviceBound.getAndSet(false)) {
-                unbindService(serviceConn);
+                getApplicationContext().unbindService(serviceConn);
             }
         } catch (Throwable ignored) {}
         mcbBinder = null;
@@ -371,7 +371,7 @@ public class McbBridgeService extends Service {
         try {
             Intent intent = new Intent();
             intent.setComponent(new ComponentName(MCB_PKG, MCB_CLS));
-            boolean ok = bindService(intent, serviceConn, Context.BIND_AUTO_CREATE);
+            boolean ok = getApplicationContext().bindService(intent, serviceConn, Context.BIND_AUTO_CREATE);
             Log.i(TAG, "bindService(RiptMcbService) returned " + ok);
             if (!ok) {
                 if (core != null) core.setLastBindError("bindService returned false");

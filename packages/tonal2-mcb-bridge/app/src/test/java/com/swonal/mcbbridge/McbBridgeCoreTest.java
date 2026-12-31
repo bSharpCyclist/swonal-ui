@@ -7,9 +7,12 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -308,6 +311,17 @@ class McbBridgeCoreTest {
         core.executeAsyncSafetyDisengage("FAULT_RETRY", "retry2");
         assertEquals("FAULT", core.motorState);
         assertFalse(core.weightEnabled);
+
+        // Advance past TELEMETRY_STALE_MS while still in FAULT -> MUST still retry WEIGHT OFF when bound
+        events.scheduledDisengageReasons.clear();
+        core.weightEnabled = true;
+        clock.advance(McbBridgeCore.FAULT_RETRY_INTERVAL_MS + McbBridgeCore.TELEMETRY_STALE_MS);
+        assertFalse(core.isTelemetryFresh());
+        core.runSafetyWatchdogTick();
+        assertEquals(List.of("FAULT_RETRY"), events.scheduledDisengageReasons);
+        racks.set(0);
+        core.executeAsyncSafetyDisengage("FAULT_RETRY", "staleRetry");
+        assertEquals("FAULT", core.motorState);
 
         // Binder reconnect schedules deliberate RECONNECT_DISENGAGE and preserves FAULT
         events.scheduledDisengageReasons.clear();
@@ -629,6 +643,140 @@ class McbBridgeCoreTest {
         core.runSafetyWatchdogTick();
 
         assertEquals(List.of("TELEMETRY_STALE"), events.scheduledDisengageReasons);
+    }
+
+    @Test
+    void pendingEngageSurvivesInFlightRackedFramesAndTimesOutSafely() throws Exception {
+        events.clientCount = 1;
+        assertTrue(core.setTargetWeight(30.0, "standard", 0, true).isOk());
+        assertNull(core.enableWeight());
+
+        // Deliver two in-flight is_racked=true frames (20 ms, 40 ms) before motor reacts
+        clock.advance(20);
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+        clock.advance(20);
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+
+        // Weight MUST still count as engaged during the in-flight window
+        assertTrue(core.isEngaged());
+        assertTrue(core.weightEnabled);
+        assertEquals("ENGAGED", core.motorState);
+        assertEquals(McbBridgeCore.CODE_ENGAGED, core.setTargetWeight(50.0, "standard", 0, true).code);
+        assertEquals(McbBridgeCore.CODE_ENGAGED, core.setAccessory("BAR", true).code);
+        assertEquals(30.0, core.targetWeightLb, 0.001);
+
+        // toggleWeight() during in-flight window must send WEIGHT OFF (rack_en=1), not WEIGHT ON
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        assertNull(core.toggleWeight());
+        clock.onSleep = null;
+        JSONObject lastSent = new JSONObject(transport.sent.get(transport.sent.size() - 1));
+        assertEquals(McbBridgeCore.MSG_RACK, lastSent.getInt("msgtype"));
+        assertEquals(1, lastSent.getJSONObject("body").getInt("rack_en"));
+        assertFalse(core.isEngaged());
+
+        // If board NEVER reports engaged after enableWeight(), watchdog triggers ENGAGE_TIMEOUT at 1.5 s
+        events.scheduledDisengageReasons.clear();
+        assertNull(core.enableWeight());
+        for (int i = 0; i < 14; i++) {
+            clock.advance(100);
+            core.updateHeartbeat();
+            sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            core.runSafetyWatchdogTick();
+        }
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+
+        clock.advance(100);
+        core.updateHeartbeat();
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+        assertEquals(List.of("ENGAGE_TIMEOUT"), events.scheduledDisengageReasons);
+
+        racks.set(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        core.executeAsyncSafetyDisengage("ENGAGE_TIMEOUT", "timeout");
+        assertFalse(core.isEngaged());
+        assertEquals("IDLE_WEIGHT_OFF", core.motorState);
+    }
+
+    @Test
+    void enableWeightWaitingBehindWeightOffIsRefused() throws Exception {
+        engageAuthorized(30.0, 5.0, 5.0);
+        int sentBefore = transport.sent.size();
+
+        CountDownLatch inWeightOffWait = new CountDownLatch(1);
+        CountDownLatch releaseWeightOff = new CountDownLatch(1);
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            inWeightOffWait.countDown();
+            try {
+                releaseWeightOff.await(3, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {}
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+
+        AtomicBoolean offOk = new AtomicBoolean(false);
+        Thread offThread = new Thread(() -> offOk.set(core.disableWeightConfirmed("CUTOFF")));
+        offThread.start();
+        assertTrue(inWeightOffWait.await(3, TimeUnit.SECONDS));
+
+        // Start enableWeight() while WEIGHT OFF holds cmdLock
+        AtomicReference<String> enableErr = new AtomicReference<>();
+        Thread onThread = new Thread(() -> enableErr.set(core.enableWeight()));
+        onThread.start();
+        // Give onThread a brief moment to capture weightOffEpoch and block on cmdLock
+        Thread.sleep(40);
+        releaseWeightOff.countDown();
+
+        offThread.join(3000);
+        onThread.join(3000);
+        assertTrue(offOk.get());
+        assertNotNull(enableErr.get(), "enableWeight waiting behind WEIGHT OFF must be refused");
+        assertFalse(core.isEngaged());
+        // Only the RACK(rack_en=1) from WEIGHT OFF should have been transmitted — never a trailing WEIGHT ON
+        assertEquals(sentBefore + 1, transport.sent.size());
+        JSONObject onlyCmd = new JSONObject(transport.sent.get(transport.sent.size() - 1));
+        assertEquals(1, onlyCmd.getJSONObject("body").getInt("rack_en"));
+    }
+
+    @Test
+    void onScreenWeightOnSucceedsDuringStepLoadAndAccessoryHolds() {
+        events.clientCount = 1;
+        core.stepLoadHold = true;
+        core.expectedAccessory = "BAR"; // active is HANDLES -> button hold active
+
+        // On-screen WEIGHT ON must succeed and NOT be disengaged even if a racked frame arrives first
+        assertNull(core.enableWeight());
+        clock.advance(20);
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+        clock.advance(40);
+        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        clock.advance(600);
+        core.updateHeartbeat();
+        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        core.runSafetyWatchdogTick();
+
+        assertTrue(events.scheduledDisengageReasons.isEmpty(), "Screen WEIGHT ON must not trip button-only holds");
+        assertEquals("ENGAGED", core.motorState);
+        assertTrue(core.weightEnabled);
+
+        // offTonalStepHeld still blocks on-screen WEIGHT ON
+        sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+        core.offTonalStepHeld = true;
+        assertNotNull(core.enableWeight());
     }
 
     @Test
