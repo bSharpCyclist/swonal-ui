@@ -15,8 +15,8 @@ android {
 
         val propVersionCode = (project.findProperty("swonalVersionCode") as String?)?.toIntOrNull()
         val propVersionName = (project.findProperty("swonalVersionName") as String?)?.trim()?.takeIf { it.isNotEmpty() }
-        versionCode = propVersionCode ?: 7
-        versionName = propVersionName ?: "0.4.3"
+        versionCode = propVersionCode ?: 8
+        versionName = propVersionName ?: "0.4.4"
     }
 
     signingConfigs {

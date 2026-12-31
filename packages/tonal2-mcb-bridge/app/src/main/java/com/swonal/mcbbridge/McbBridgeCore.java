@@ -66,6 +66,7 @@ public class McbBridgeCore {
     public static final long ENABLE_ENGAGE_CORRELATION_MS = 1500L;
     public static final long UNCOMMANDED_LATCH_GRACE_MS = 500L;
     public static final long FAULT_RETRY_INTERVAL_MS = 2000L;
+    public static final long MAINTENANCE_LOCK_KEEP_MS = 15L * 60L * 1000L;
 
     public static final String CODE_ENGAGED = "ENGAGED";
     public static final String CODE_LINK_LOST = "LINK_LOST";
@@ -159,14 +160,54 @@ public class McbBridgeCore {
         };
     }
 
+    public static final class MaintenanceLockRecord {
+        public final String bootId;
+        public final long untilElapsedMs;
+
+        public MaintenanceLockRecord(String bootId, long untilElapsedMs) {
+            this.bootId = bootId;
+            this.untilElapsedMs = untilElapsedMs;
+        }
+    }
+
+    public interface MaintenanceLockStore {
+        /** Returns null when no kept lock file exists; throws if the file exists but is unreadable. */
+        MaintenanceLockRecord load() throws Exception;
+
+        /** Atomically persists the lock record; returns true on success. */
+        boolean save(MaintenanceLockRecord record);
+
+        /** Deletes any kept lock file; returns true on success or if already absent. */
+        boolean clear();
+
+        /** Current Linux boot_id, or null if unavailable. */
+        String currentBootId();
+    }
+
+    public static final class MaintenanceLockResult {
+        public final boolean ok;
+        public final boolean maintenanceLocked;
+        public final boolean persisted;
+        public final String detail;
+
+        public MaintenanceLockResult(boolean ok, boolean maintenanceLocked, boolean persisted, String detail) {
+            this.ok = ok;
+            this.maintenanceLocked = maintenanceLocked;
+            this.persisted = persisted;
+            this.detail = detail;
+        }
+    }
+
     private final Transport transport;
     private final Clock clock;
     private final BridgeLogger log;
     private volatile Events events;
     private volatile SleepController sleepController = SleepController.UNSUPPORTED;
+    private volatile MaintenanceLockStore maintenanceLockStore = null;
 
     private final Object cmdLock = new Object();
     private final Object telemetryStateLock = new Object();
+    private final Object lockPersistLock = new Object();
     private final AtomicInteger mcbState = new AtomicInteger(-1);
     private final AtomicInteger lastStatus = new AtomicInteger(-1);
     private final AtomicLong totalMessages = new AtomicLong(0);
@@ -218,6 +259,12 @@ public class McbBridgeCore {
     public volatile double echoedBaseWeightLb = -1.0;
     public volatile int echoedControlMode = -1;
     public volatile String profileEchoState = "unknown";
+    public volatile boolean profileSyncedToBoard = false;
+
+    // Maintenance lock state (15-minute keep period, boot-scoped when store is configured)
+    private volatile boolean maintenanceLocked = false;
+    private volatile long maintenanceLockUntilElapsedMs = -1L;
+    private final AtomicLong maintenanceLockReleases = new AtomicLong(0L);
 
     // Safety timers, engagement provenance & disengage confirmation state
     private volatile long barTiltStartElapsedMs = -1L;
@@ -253,6 +300,158 @@ public class McbBridgeCore {
 
     public void setSleepController(SleepController sleepController) {
         this.sleepController = sleepController != null ? sleepController : SleepController.UNSUPPORTED;
+    }
+
+    public void setMaintenanceLockStore(MaintenanceLockStore store) {
+        this.maintenanceLockStore = store;
+    }
+
+    /**
+     * Restores any kept maintenance lock from before a bridge restart (same boot, within 15 min).
+     * An unreadable file fails safe into locked state for {@link #MAINTENANCE_LOCK_KEEP_MS}.
+     */
+    public void restoreMaintenanceLock() {
+        MaintenanceLockStore store = maintenanceLockStore;
+        if (store == null) return;
+        long now = clock.elapsedRealtimeMs();
+        synchronized (cmdLock) {
+            try {
+                MaintenanceLockRecord rec = store.load();
+                if (rec == null) {
+                    maintenanceLocked = false;
+                    maintenanceLockUntilElapsedMs = -1L;
+                    return;
+                }
+                String curBoot = store.currentBootId();
+                boolean differentBoot = (rec.bootId != null && !rec.bootId.isEmpty()
+                        && curBoot != null && !curBoot.isEmpty()
+                        && !rec.bootId.equals(curBoot));
+                if (differentBoot || rec.untilElapsedMs <= now) {
+                    store.clear();
+                    maintenanceLocked = false;
+                    maintenanceLockUntilElapsedMs = -1L;
+                    return;
+                }
+                long cappedUntil = Math.min(rec.untilElapsedMs, now + MAINTENANCE_LOCK_KEEP_MS);
+                maintenanceLocked = true;
+                maintenanceLockUntilElapsedMs = cappedUntil;
+                log.warn("Restored kept maintenance lock from before restart (remaining "
+                        + ((cappedUntil - now) / 1000L) + " s)");
+            } catch (Throwable t) {
+                maintenanceLocked = true;
+                maintenanceLockUntilElapsedMs = now + MAINTENANCE_LOCK_KEEP_MS;
+                log.warn("Unreadable maintenance lock file (" + t.getMessage()
+                        + "); failing safe into locked state for 15 min");
+            }
+        }
+    }
+
+    /**
+     * Returns whether the maintenance lock currently blocks engages, automatically lapsing if
+     * the 15-minute keep period has elapsed.
+     */
+    public boolean isMaintenanceLocked() {
+        if (!maintenanceLocked) return false;
+        long until = maintenanceLockUntilElapsedMs;
+        if (until < 0 || clock.elapsedRealtimeMs() < until) {
+            return true;
+        }
+        synchronized (telemetryStateLock) {
+            if (!maintenanceLocked) return false;
+            if (maintenanceLockUntilElapsedMs >= 0 && clock.elapsedRealtimeMs() >= maintenanceLockUntilElapsedMs) {
+                maintenanceLocked = false;
+                maintenanceLockUntilElapsedMs = -1L;
+                maintenanceLockReleases.incrementAndGet();
+                log.warn("Maintenance lock lapsed after 15 min without explicit release");
+                MaintenanceLockStore store = maintenanceLockStore;
+                if (store != null) {
+                    try { store.clear(); } catch (Throwable ignored) {}
+                }
+                return false;
+            }
+        }
+        return maintenanceLocked;
+    }
+
+    /**
+     * Acquires or releases the motor maintenance lock (used by Swonal Kiosk before self-update,
+     * Restart, and Shut Down).
+     *
+     * <p>When {@code locked == true}:
+     * <ol>
+     *   <li>Sets the lock immediately so all engage paths are blocked before WEIGHT OFF runs.</li>
+     *   <li>Confirms WEIGHT OFF via board telemetry; returns {@code ok=false} if unconfirmed.</li>
+     *   <li>Persists the lock (when a {@link MaintenanceLockStore} is configured); returns
+     *       {@code ok=false} if persistence fails or a concurrent release superseded the lock.</li>
+     * </ol>
+     */
+    public MaintenanceLockResult setMaintenanceLock(boolean locked) {
+        MaintenanceLockStore store = maintenanceLockStore;
+        if (locked) {
+            long releasesBefore;
+            long until;
+            synchronized (telemetryStateLock) {
+                releasesBefore = maintenanceLockReleases.get();
+                until = clock.elapsedRealtimeMs() + MAINTENANCE_LOCK_KEEP_MS;
+                maintenanceLocked = true;
+                maintenanceLockUntilElapsedMs = until;
+            }
+
+            boolean offConfirmed = disableWeightConfirmed("MAINTENANCE_LOCK");
+
+            boolean persisted = false;
+            boolean stillLocked;
+            synchronized (lockPersistLock) {
+                stillLocked = isMaintenanceLocked() && maintenanceLockReleases.get() == releasesBefore;
+                if (stillLocked && store != null) {
+                    String bootId = null;
+                    try { bootId = store.currentBootId(); } catch (Throwable ignored) {}
+                    persisted = store.save(new MaintenanceLockRecord(bootId, until));
+                }
+            }
+
+            if (!stillLocked) {
+                return new MaintenanceLockResult(
+                        false,
+                        isMaintenanceLocked(),
+                        persisted,
+                        "Maintenance lock was released before acquisition completed"
+                );
+            }
+            if (!offConfirmed) {
+                return new MaintenanceLockResult(
+                        false,
+                        true,
+                        persisted,
+                        "Maintenance lock set, but WEIGHT OFF was not confirmed by board telemetry"
+                );
+            }
+            if (store != null && !persisted) {
+                return new MaintenanceLockResult(
+                        false,
+                        true,
+                        false,
+                        "Maintenance lock set, but failed to persist lock file for restart survival"
+                );
+            }
+            return new MaintenanceLockResult(true, true, persisted, null);
+        } else {
+            synchronized (cmdLock) {
+                synchronized (telemetryStateLock) {
+                    maintenanceLocked = false;
+                    maintenanceLockUntilElapsedMs = -1L;
+                    maintenanceLockReleases.incrementAndGet();
+                }
+                boolean cleared = true;
+                synchronized (lockPersistLock) {
+                    if (store != null && !maintenanceLocked) {
+                        cleared = store.clear();
+                    }
+                }
+                notifyTelemetry(true);
+                return new MaintenanceLockResult(true, false, cleared, null);
+            }
+        }
     }
 
     public boolean isNativeSleepAvailable() {
@@ -311,6 +510,7 @@ public class McbBridgeCore {
             commandedEngaged = false;
             pendingEngage = false;
             pendingEngageSinceElapsedMs = -1L;
+            profileSyncedToBoard = false;
             lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
             lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
             uncommandedEngageSinceElapsedMs = -1L;
@@ -329,6 +529,7 @@ public class McbBridgeCore {
             commandedEngaged = false;
             pendingEngage = false;
             pendingEngageSinceElapsedMs = -1L;
+            profileSyncedToBoard = false;
             lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
             lastAllowedHandlePressElapsedMs = -HANDLE_PRESS_CORRELATION_MS - 1L;
             uncommandedEngageSinceElapsedMs = -1L;
@@ -525,6 +726,9 @@ public class McbBridgeCore {
     public void executeAsyncSafetyDisengage(String reason, String message) {
         try {
             boolean confirmed = disableWeightConfirmed(reason);
+            if (confirmed && "RECONNECT_DISENGAGE".equals(reason)) {
+                syncCurrentProfileIfSafe();
+            }
             Events ev = events;
             if (ev != null) {
                 ev.onSafetyEvent(
@@ -535,6 +739,28 @@ public class McbBridgeCore {
             }
         } finally {
             watchdogDisengageInFlight.set(false);
+        }
+    }
+
+    /**
+     * Writes the bridge's current safe target profile (e.g., 5 lb standard on fresh startup) to
+     * the board once disengaged and firmware-verified, so a subsequent Smart Handle press never
+     * engages an older profile left on the motor board from a previous session.
+     */
+    private void syncCurrentProfileIfSafe() {
+        synchronized (cmdLock) {
+            if (shuttingDown.get()
+                    || isEngaged()
+                    || "FAULT".equals(motorState)
+                    || !transport.isBound()
+                    || !isTelemetryFresh()
+                    || !isFirmwareVerified()) {
+                return;
+            }
+            String err = sendCurrentProfileLocked();
+            if (err != null) {
+                log.warn("Bring-up profile sync skipped/failed: " + err);
+            }
         }
     }
 
@@ -655,6 +881,9 @@ public class McbBridgeCore {
             }
             if (shuttingDown.get()) {
                 return "Bridge is shutting down";
+            }
+            if (isMaintenanceLocked()) {
+                return "Motor is locked for maintenance";
             }
             if (!transport.isBound() || !isTelemetryFresh()) {
                 return "Motor board link unavailable or telemetry stale";
@@ -873,6 +1102,9 @@ public class McbBridgeCore {
             String payload = msg.toString();
             log.info("TX MASS_PROFILE_SET: " + payload);
             boolean ok = transport.sendJson(payload);
+            if (ok) {
+                profileSyncedToBoard = true;
+            }
             return ok ? null : "MCBService rejected MASS_PROFILE_SET";
         } catch (Throwable t) {
             log.error("sendCurrentProfileLocked failed: " + t, t);
@@ -1068,6 +1300,10 @@ public class McbBridgeCore {
             triggerAsyncSafetyDisengage("SHUTDOWN_DISENGAGE", "Board engaged during shutdown");
             return;
         }
+        if (isMaintenanceLocked()) {
+            triggerAsyncSafetyDisengage("MAINTENANCE_LOCK", "Board engaged while maintenance lock active");
+            return;
+        }
         if (!isFirmwareVerified()) {
             triggerAsyncSafetyDisengage(
                     "UNVERIFIED_FIRMWARE",
@@ -1091,6 +1327,13 @@ public class McbBridgeCore {
             lastEnableCommandElapsedMs = -ENABLE_ENGAGE_CORRELATION_MS - 1L;
             uncommandedEngageSinceElapsedMs = -1L;
             updateHeartbeat();
+            return;
+        }
+        if (!profileSyncedToBoard) {
+            triggerAsyncSafetyDisengage(
+                    "PROFILE_NOT_SYNCED",
+                    "Board engaged before bridge synced its target resistance profile"
+            );
             return;
         }
         if (isButtonEngageHeld()) {
@@ -1123,14 +1366,18 @@ public class McbBridgeCore {
         boolean noClients = (ev == null || ev.activeClientCount() == 0);
         // Otherwise this press is attempting to engage (or arrived right after firmware engaged).
         if (shuttingDown.get()
+                || isMaintenanceLocked()
                 || "FAULT".equals(motorState)
                 || !isFirmwareVerified()
+                || !profileSyncedToBoard
                 || isButtonEngageHeld()
                 || noClients) {
             String reason;
             if (shuttingDown.get()) reason = "SHUTDOWN_DISENGAGE";
+            else if (isMaintenanceLocked()) reason = "MAINTENANCE_LOCK";
             else if ("FAULT".equals(motorState)) reason = "FAULT_ENGAGE_REFUSED";
             else if (!isFirmwareVerified()) reason = "UNVERIFIED_FIRMWARE";
+            else if (!profileSyncedToBoard) reason = "PROFILE_NOT_SYNCED";
             else if (isButtonEngageHeld()) reason = activeHoldReason();
             else reason = "WS_CLIENT_LOST";
             triggerAsyncSafetyDisengage(reason, "Smart Handle/Bar press refused (" + reason + ")");
@@ -1231,6 +1478,8 @@ public class McbBridgeCore {
                     .put("echoed_control_mode", echoedControlMode));
             h.put("composite_modes", true);
             h.put("load_acks", true);
+            h.put("maintenance_locked", isMaintenanceLocked());
+            h.put("profile_synced", profileSyncedToBoard);
             h.put("supports_native_sleep", isNativeSleepAvailable());
             h.put("mcb_bound", transport.isBound());
             h.put("mcb_messages", totalMessages.get());
@@ -1305,6 +1554,8 @@ public class McbBridgeCore {
             d.put("weight_enabled", weightEnabled);
             d.put("last_is_racked", lastIsRacked);
             d.put("commanded_engaged", commandedEngaged);
+            d.put("maintenance_locked", isMaintenanceLocked());
+            d.put("profile_synced", profileSyncedToBoard);
             d.put("firmware_verified_by", firmwareVerifiedBy);
             d.put("firmware_version", mcbFirmwareVersion == null ? JSONObject.NULL : mcbFirmwareVersion);
             d.put("target_weight_lb", targetWeightLb);

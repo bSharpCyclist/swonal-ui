@@ -141,6 +141,28 @@ class LocalWsServerTest {
         HttpResult clearFault = http("POST", "/api/motor/clear-fault", "{}");
         assertEquals(200, clearFault.code);
 
+        // Maintenance lock: 400 on non-boolean, 200 on acquire/release, 503 when WEIGHT OFF unconfirmed
+        HttpResult badMaint = http("POST", "/api/motor/maintenance", "{\"locked\":\"yes\"}");
+        assertEquals(400, badMaint.code);
+
+        HttpResult lockOn = http("POST", "/api/motor/maintenance", "{\"locked\":true}");
+        assertEquals(200, lockOn.code);
+        assertTrue(new JSONObject(lockOn.body).getBoolean("maintenance_locked"));
+        assertTrue(core.isMaintenanceLocked());
+
+        HttpResult lockOff = http("POST", "/api/motor/maintenance", "{\"locked\":false}");
+        assertEquals(200, lockOff.code);
+        assertFalse(new JSONObject(lockOff.body).getBoolean("maintenance_locked"));
+        assertFalse(core.isMaintenanceLocked());
+
+        autoConfirmRack.set(false);
+        HttpResult lockUnconfirmed = http("POST", "/api/motor/maintenance", "{\"locked\":true}");
+        assertEquals(503, lockUnconfirmed.code);
+        assertTrue(core.isMaintenanceLocked());
+        autoConfirmRack.set(true);
+        assertEquals(200, http("POST", "/api/motor/maintenance", "{\"locked\":false}").code);
+        assertEquals(200, http("POST", "/api/motor/clear-fault", "{}").code);
+
         HttpResult customMode = http("POST", "/api/mode/custom", "{}");
         assertEquals(200, customMode.code);
 
@@ -185,6 +207,7 @@ class LocalWsServerTest {
         for (String postPath : new String[]{
                 "/api/motor/disable",
                 "/api/motor/clear-fault",
+                "/api/motor/maintenance",
                 "/api/mode/custom",
                 "/api/power/sleep",
                 "/api/mock/ble-event"

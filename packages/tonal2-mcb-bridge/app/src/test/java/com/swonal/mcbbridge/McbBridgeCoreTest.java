@@ -422,6 +422,7 @@ class McbBridgeCoreTest {
     void uncommandedEngageGuardDetectsSpontaneousEngageAndCorrelatesLegitimateHandlePresses() {
         events.clientCount = 1;
         core.updateHeartbeat();
+        assertTrue(core.setTargetWeight(30.0, "standard", 0, true).isOk());
 
         // 1. Spontaneous is_racked=false with NO command and NO 0x2003 -> waits 500 ms grace then disengages
         sendMotorSample(false, 30.0, 30.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
@@ -542,6 +543,7 @@ class McbBridgeCoreTest {
 
     @Test
     void smartHandleButtonRespectsHoldsWhenOffButNeverBlocksWeightOff() {
+        assertTrue(core.setTargetWeight(25.0, "standard", 0, true).isOk());
         // Active hold blocks handle engage while weight is OFF
         core.stepLoadHold = true;
         sendHandleButtonPress();
@@ -853,6 +855,155 @@ class McbBridgeCoreTest {
     }
 
     @Test
+    void smartHandlePressBeforeProfileSyncIsDisengagedUntilProfileSynced() throws Exception {
+        events.clientCount = 1;
+        core.updateHeartbeat();
+        assertFalse(core.profileSyncedToBoard);
+
+        // 1. Handle press right after startup (before any MASS_PROFILE_SET) must be disengaged
+        sendHandleButtonPress();
+        assertTrue(events.handleActions.isEmpty(), "Unsynced handle press must not forward toggle_weight");
+        assertEquals(List.of("PROFILE_NOT_SYNCED"), events.scheduledDisengageReasons);
+
+        // Reset async guard
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        core.executeAsyncSafetyDisengage("PROFILE_NOT_SYNCED", "unsynced");
+        clock.onSleep = null;
+        events.scheduledDisengageReasons.clear();
+
+        // 2. Even if 0x1024 is_racked=false arrives BEFORE 0x2003 while unsynced -> immediate PROFILE_NOT_SYNCED
+        sendMotorSample(false, 25.0, 25.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        assertEquals(List.of("PROFILE_NOT_SYNCED"), events.scheduledDisengageReasons);
+        racks.set(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        core.executeAsyncSafetyDisengage("PROFILE_NOT_SYNCED", "unsynced2");
+        clock.onSleep = null;
+        events.scheduledDisengageReasons.clear();
+
+        // 3. Bring-up RECONNECT_DISENGAGE writes safe minimum 5 lb profile and marks profileSyncedToBoard=true
+        core.onTransportConnected();
+        assertFalse(core.profileSyncedToBoard);
+        racks.set(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        core.executeAsyncSafetyDisengage("RECONNECT_DISENGAGE", "bringup");
+        clock.onSleep = null;
+        assertTrue(core.profileSyncedToBoard);
+        JSONObject lastMsg = new JSONObject(transport.sent.get(transport.sent.size() - 1));
+        assertEquals(McbBridgeCore.MSG_MASS_PROFILE_SET, lastMsg.getInt("msgtype"));
+        assertEquals(5.0, lastMsg.getJSONObject("body").getDouble("base_weight_lbs"), 0.001);
+
+        // 4. Now Smart Handle press is accepted normally
+        events.scheduledDisengageReasons.clear();
+        clock.advance(McbBridgeCore.BUTTON_DEBOUNCE_MS + 50);
+        sendHandleButtonPress();
+        clock.advance(30);
+        sendMotorSample(false, 5.0, 5.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0);
+        assertTrue(events.scheduledDisengageReasons.isEmpty());
+        assertEquals(List.of("toggle_weight"), events.handleActions);
+    }
+
+    @Test
+    void maintenanceLockDisengagesBlocksEngagesPersistsAndLapsesAfter15Min() {
+        events.clientCount = 1;
+        FakeMaintenanceStore store = new FakeMaintenanceStore("boot-1");
+        core.setMaintenanceLockStore(store);
+
+        // Acquire while engaged with unconfirmed WEIGHT OFF -> stays locked, returns ok=false
+        engageAuthorized(30.0, 5.0, 5.0);
+        clock.onSleep = () -> clock.advance(300L);
+        McbBridgeCore.MaintenanceLockResult unconfirmed = core.setMaintenanceLock(true);
+        assertFalse(unconfirmed.ok);
+        assertTrue(unconfirmed.maintenanceLocked);
+        assertTrue(core.isMaintenanceLocked());
+        assertNotNull(core.enableWeight());
+
+        // Acquire with 3 confirmed racked frames -> ok=true, persisted=true, blocks both screen & handle engage
+        AtomicInteger racks = new AtomicInteger(0);
+        clock.onSleep = () -> {
+            if (racks.getAndIncrement() < 3) {
+                sendMotorSample(true, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            clock.advance(20L);
+        };
+        assertTrue(core.clearFault());
+        racks.set(0);
+        McbBridgeCore.MaintenanceLockResult acquired = core.setMaintenanceLock(true);
+        assertTrue(acquired.ok);
+        assertTrue(acquired.maintenanceLocked);
+        assertTrue(acquired.persisted);
+        assertNotNull(core.enableWeight());
+
+        // Smart Handle press while maintenance locked must disengage with MAINTENANCE_LOCK
+        events.scheduledDisengageReasons.clear();
+        clock.advance(McbBridgeCore.BUTTON_DEBOUNCE_MS + 50);
+        sendHandleButtonPress();
+        assertTrue(events.handleActions.isEmpty());
+        assertEquals(List.of("MAINTENANCE_LOCK"), events.scheduledDisengageReasons);
+
+        // WEIGHT OFF must still work while maintenance locked
+        racks.set(0);
+        assertTrue(core.disableWeightConfirmed("EMERGENCY_WHILE_LOCKED"));
+
+        // Simulated bridge restart on same boot restores lock
+        McbBridgeCore restartedSameBoot = new McbBridgeCore(transport, clock, events, BridgeLogger.NOOP);
+        restartedSameBoot.setMaintenanceLockStore(store);
+        restartedSameBoot.restoreMaintenanceLock();
+        assertTrue(restartedSameBoot.isMaintenanceLocked());
+
+        // Simulated reboot (different boot_id) clears kept lock
+        FakeMaintenanceStore rebootedStore = new FakeMaintenanceStore("boot-2");
+        rebootedStore.saved = store.saved;
+        McbBridgeCore afterReboot = new McbBridgeCore(transport, clock, events, BridgeLogger.NOOP);
+        afterReboot.setMaintenanceLockStore(rebootedStore);
+        afterReboot.restoreMaintenanceLock();
+        assertFalse(afterReboot.isMaintenanceLocked());
+
+        // Unreadable lock file fails safe into locked state
+        FakeMaintenanceStore corruptStore = new FakeMaintenanceStore("boot-1");
+        corruptStore.throwOnLoad = true;
+        McbBridgeCore corrupt = new McbBridgeCore(transport, clock, events, BridgeLogger.NOOP);
+        corrupt.setMaintenanceLockStore(corruptStore);
+        corrupt.restoreMaintenanceLock();
+        assertTrue(corrupt.isMaintenanceLocked());
+
+        // Keep period lapses after 15 minutes without explicit release
+        clock.advance(McbBridgeCore.MAINTENANCE_LOCK_KEEP_MS + 1000L);
+        assertFalse(core.isMaintenanceLocked());
+
+        // Persistence failure on acquire keeps lock held but returns ok=false (503)
+        store.failSave = true;
+        racks.set(0);
+        McbBridgeCore.MaintenanceLockResult saveFailed = core.setMaintenanceLock(true);
+        assertFalse(saveFailed.ok);
+        assertTrue(saveFailed.maintenanceLocked);
+        assertFalse(saveFailed.persisted);
+        store.failSave = false;
+
+        // Explicit release unlocks and clears store
+        McbBridgeCore.MaintenanceLockResult released = core.setMaintenanceLock(false);
+        assertTrue(released.ok);
+        assertFalse(released.maintenanceLocked);
+        assertFalse(core.isMaintenanceLocked());
+        assertNull(store.saved);
+    }
+
+    @Test
     void bootReceiverSlotMatchingOnlyStartsOnExactConfiguredSlot() {
         assertTrue(BootReceiver.shouldStartForSlot("_a", "_a"));
         assertTrue(BootReceiver.shouldStartForSlot("_b", "_b"));
@@ -1002,6 +1153,41 @@ class McbBridgeCoreTest {
         @Override
         public void scheduleAsyncSafetyDisengage(String reason, String message) {
             scheduledDisengageReasons.add(reason);
+        }
+    }
+
+    private static class FakeMaintenanceStore implements McbBridgeCore.MaintenanceLockStore {
+        final String bootId;
+        McbBridgeCore.MaintenanceLockRecord saved;
+        boolean throwOnLoad = false;
+        boolean failSave = false;
+
+        FakeMaintenanceStore(String bootId) {
+            this.bootId = bootId;
+        }
+
+        @Override
+        public McbBridgeCore.MaintenanceLockRecord load() throws Exception {
+            if (throwOnLoad) throw new java.io.IOException("corrupt lock file");
+            return saved;
+        }
+
+        @Override
+        public boolean save(McbBridgeCore.MaintenanceLockRecord record) {
+            if (failSave) return false;
+            saved = record;
+            return true;
+        }
+
+        @Override
+        public boolean clear() {
+            saved = null;
+            return true;
+        }
+
+        @Override
+        public String currentBootId() {
+            return bootId;
         }
     }
 }

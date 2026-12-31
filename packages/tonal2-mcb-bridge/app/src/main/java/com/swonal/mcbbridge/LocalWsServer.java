@@ -268,6 +268,28 @@ public class LocalWsServer {
                         .put("weight_enabled", core.weightEnabled)
                         .put("state", core.motorState)
                         .toString();
+            } else if ("/api/motor/maintenance".equals(path) && "POST".equalsIgnoreCase(method)) {
+                Object rawLocked = null;
+                try {
+                    if (!reqBody.isEmpty()) {
+                        rawLocked = new JSONObject(reqBody).opt("locked");
+                    }
+                } catch (Throwable ignored) {}
+                if (!(rawLocked instanceof Boolean)) {
+                    code = 400;
+                    body = "{\"detail\":\"locked must be a boolean\"}";
+                } else {
+                    McbBridgeCore.MaintenanceLockResult res = core.setMaintenanceLock((Boolean) rawLocked);
+                    code = res.ok ? 200 : 503;
+                    JSONObject resp = new JSONObject()
+                            .put("status", res.ok ? "ok" : "error")
+                            .put("maintenance_locked", res.maintenanceLocked)
+                            .put("weight_enabled", core.weightEnabled)
+                            .put("state", core.motorState)
+                            .put("persisted", res.persisted);
+                    if (res.detail != null) resp.put("detail", res.detail);
+                    body = resp.toString();
+                }
             } else if ("/api/mode/custom".equals(path) && "POST".equalsIgnoreCase(method)) {
                 boolean ok = core.ensureCustomMode();
                 code = ok ? 200 : 503;

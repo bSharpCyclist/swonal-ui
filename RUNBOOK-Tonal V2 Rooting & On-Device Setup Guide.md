@@ -490,11 +490,12 @@ adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.mcbbridge'"
 adb shell "su -c 'dumpsys deviceidle whitelist +com.swonal.kiosk'"
 adb shell "su -c 'pm disable com.swonal.kiosk/.receiver.BootReceiver'"
 
-# 3. REQUIRED if your custom rooted slot is _b (skip ONLY if your custom slot is _a, the default).
-#    Skipping this on a _b install leaves the bridge targeting _a, which would launch Swonal over
-#    Stock _a on rollback! Verify with logcat after running: "Saved configured Swonal boot slot: _b".
-# adb shell "su -c 'am start-foreground-service -n com.swonal.mcbbridge/.McbBridgeService --es configure_swonal_slot _b'"
-# adb shell "logcat -d -s SwonalMcbBridge:I | grep 'Saved configured Swonal boot slot'"
+# 3. REQUIRED on BOTH _a and _b installs: explicitly configure your custom rooted slot
+#    (replace _a with _b if your custom rooted slot is _b). Running this explicitly prevents
+#    a saved slot from a previous bridge install from surviving `adb install -r` and launching
+#    Swonal over Stock on rollback. Verify the saved value in logcat right after:
+adb shell "su -c 'am start-foreground-service -n com.swonal.mcbbridge/.McbBridgeService --es configure_swonal_slot _a'"
+adb shell "logcat -d -s SwonalMcbBridge:I | grep 'Saved configured Swonal boot slot'"
 
 # 4. Start the bridge and launch Swonal Kiosk
 adb shell "su -c 'am start-foreground-service --ez launch_kiosk true -n com.swonal.mcbbridge/.McbBridgeService'"
@@ -534,9 +535,16 @@ Because your Stock slot was never modified and no Stock Tonal packages or Device
 ```
 
 3. Power off, disconnect USB-C, and power on normally.
-   * Stock Tonal boots untouched.
-   * `com.swonal.mcbbridge`'s `BootReceiver` checks `ro.boot.slot_suffix`, sees the Stock slot, and exits immediately as a complete no-op *(provided `_b` installs ran required Step 3 in Phase 6 and verified `Saved configured Swonal boot slot: _b`; if you are unsure before switching back from a `_b` install, run `adb shell "su -c 'pm disable com.swonal.mcbbridge/.BootReceiver'"` from the custom slot first, and remember to `pm enable` it before booting the custom slot again)*.
+   * Stock Tonal's A/B partitions (`boot`, `system`, `vendor`) were never modified and boot Stock Tonal normally.
+   * `com.swonal.mcbbridge`'s `BootReceiver` checks `ro.boot.slot_suffix`, sees the Stock slot, and exits immediately as a complete no-op *(provided Phase 6 Step 3 configured and verified your custom slot; if you are unsure before switching back, run `adb shell "su -c 'pm disable com.swonal.mcbbridge/.BootReceiver'"` from the custom slot first, and remember to `pm enable` it before booting the custom slot again)*.
    * Because Phase 6 disabled `com.swonal.kiosk/.receiver.BootReceiver` (leaving boot orchestration solely to our slot-aware bridge), Swonal Kiosk will **not** launch over Stock Tonal on the Stock slot. *(If you skipped that command in Phase 6, run `adb shell "su -c 'pm disable com.swonal.kiosk/.receiver.BootReceiver'"` before switching back — do **not** run `adb uninstall com.swonal.kiosk` unless you have first exported and verified a backup of your Swonal workout database, because uninstalling deletes the app's private database.)*
+   * **Note on shared `userdata`:** Because Android's `userdata` partition is shared across A/B slots (not slotted), the sideloaded APKs (`com.swonal.mcbbridge`, `com.swonal.kiosk`), `SleepAdminReceiver` device admin, Doze whitelist entries, and pre-authorized ADB key (`/data/misc/adb/adb_keys`) remain on `userdata` in an inactive state until removed. If you want to revert `userdata` back to a clean pre-Swonal state before switching slots (after backing up any Swonal workout history you want to keep), run from the rooted slot:
+     ```bash
+     adb shell "su -c 'dpm remove-active-admin com.swonal.mcbbridge/.SleepAdminReceiver'"
+     adb shell "su -c 'pm uninstall com.swonal.mcbbridge'"
+     adb shell "su -c 'pm uninstall com.swonal.kiosk'"
+     adb shell "su -c 'rm -f /data/misc/adb/adb_keys'"
+     ```
 
 ---
 

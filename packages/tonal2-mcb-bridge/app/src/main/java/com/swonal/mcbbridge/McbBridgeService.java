@@ -21,6 +21,12 @@ import android.util.Log;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -57,6 +63,7 @@ public class McbBridgeService extends Service {
     private static final long REBIND_RETRY_MS = 3000L;
 
     private volatile IBinder mcbBinder = null;
+    private final AtomicBoolean bindingRegistered = new AtomicBoolean(false);
     private final AtomicBoolean serviceBound = new AtomicBoolean(false);
     private final AtomicBoolean listenerRegistered = new AtomicBoolean(false);
     private volatile boolean destroyed = false;
@@ -197,6 +204,8 @@ public class McbBridgeService extends Service {
         };
 
         core = new McbBridgeCore(transport, clock, null, logger);
+        core.setMaintenanceLockStore(createMaintenanceLockStore());
+        core.restoreMaintenanceLock();
         final ComponentName sleepAdminComponent = new ComponentName(this, SleepAdminReceiver.class);
         core.setSleepController(new McbBridgeCore.SleepController() {
             @Override
@@ -325,8 +334,9 @@ public class McbBridgeService extends Service {
                 callRemoveListener(binderSnapshot);
             }
         } catch (Throwable ignored) {}
+        serviceBound.set(false);
         try {
-            if (serviceBound.getAndSet(false)) {
+            if (bindingRegistered.getAndSet(false)) {
                 getApplicationContext().unbindService(serviceConn);
             }
         } catch (Throwable ignored) {}
@@ -372,6 +382,9 @@ public class McbBridgeService extends Service {
             Intent intent = new Intent();
             intent.setComponent(new ComponentName(MCB_PKG, MCB_CLS));
             boolean ok = getApplicationContext().bindService(intent, serviceConn, Context.BIND_AUTO_CREATE);
+            if (ok) {
+                bindingRegistered.set(true);
+            }
             Log.i(TAG, "bindService(RiptMcbService) returned " + ok);
             if (!ok) {
                 if (core != null) core.setLastBindError("bindService returned false");
@@ -446,6 +459,76 @@ public class McbBridgeService extends Service {
             reply.recycle();
             data.recycle();
         }
+    }
+
+    private McbBridgeCore.MaintenanceLockStore createMaintenanceLockStore() {
+        final File lockFile = new File(getFilesDir(), "swonal-maintenance-lock.json");
+        final File tmpFile = new File(getFilesDir(), "swonal-maintenance-lock.json.tmp");
+        return new McbBridgeCore.MaintenanceLockStore() {
+            @Override
+            public McbBridgeCore.MaintenanceLockRecord load() throws Exception {
+                if (!lockFile.exists()) return null;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(lockFile), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject obj = new JSONObject(sb.toString());
+                String bootId = obj.isNull("boot_id") ? null : obj.optString("boot_id", null);
+                long untilMs = obj.getLong("until_elapsed_ms");
+                return new McbBridgeCore.MaintenanceLockRecord(bootId, untilMs);
+            }
+
+            @Override
+            public boolean save(McbBridgeCore.MaintenanceLockRecord record) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("boot_id", record.bootId == null ? JSONObject.NULL : record.bootId);
+                    obj.put("until_elapsed_ms", record.untilElapsedMs);
+                    byte[] bytes = obj.toString().getBytes(StandardCharsets.UTF_8);
+                    try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                        fos.getFD().sync();
+                    }
+                    if (!tmpFile.renameTo(lockFile)) {
+                        if (lockFile.exists()) lockFile.delete();
+                        return tmpFile.renameTo(lockFile);
+                    }
+                    return true;
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed persisting maintenance lock: " + t.getMessage());
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean clear() {
+                try {
+                    boolean ok = true;
+                    if (tmpFile.exists()) tmpFile.delete();
+                    if (lockFile.exists()) ok = lockFile.delete();
+                    return ok;
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed clearing maintenance lock: " + t.getMessage());
+                    return false;
+                }
+            }
+
+            @Override
+            public String currentBootId() {
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(
+                                new FileInputStream("/proc/sys/kernel/random/boot_id"),
+                                StandardCharsets.US_ASCII))) {
+                    String line = br.readLine();
+                    return (line != null && !line.trim().isEmpty()) ? line.trim() : null;
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+        };
     }
 
     private void callRemoveListener(IBinder service) throws RemoteException {
