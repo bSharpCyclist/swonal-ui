@@ -121,6 +121,20 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
             return "Can't sleep right now"
         }
         dismissWarning()
+        if (repo.canUseNativeSleep() && repo.requestNativeSleep()) {
+            // Real SCREEN_OFF (Tonal 2): MCBServiceElite spins down the fans while SPI stays alive.
+            if (generation == stopGeneration && blankOverlay == null) {
+                engageGate.releaseWithoutOverlay()
+            }
+            IdleActivityTracker.noteActivity()
+            return null
+        }
+        if (generation != stopGeneration || activity.isFinishing || activity.isDestroyed ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            if (blankOverlay == null) engageGate.releaseWithoutOverlay()
+            return "Can't sleep right now"
+        }
         if (blankOverlay == null) blankScreen()
         if (blankOverlay == null) {
             engageGate.releaseWithoutOverlay()
@@ -164,7 +178,7 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
         lastTickMs = null
     }
 
-    private fun tick() {
+    private suspend fun tick() {
         val now = SystemClock.elapsedRealtime()
         val gap = ScreenSleepPolicy.isTickGap(lastTickMs, now)
         lastTickMs = now
@@ -237,7 +251,11 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
                 val warned = warningDialog?.isShowing == true
                 dismissWarning()
                 if (warned) {
-                    blankScreen()
+                    if (app.repository.canUseNativeSleep()) {
+                        enterNativeSleepOrBlankFallback()
+                    } else {
+                        blankScreen()
+                    }
                 } else {
                     // Never blank the screen without the countdown having been on screen
                     // (e.g. the dialog failed to show, or the main thread stalled through it).
@@ -301,6 +319,41 @@ class ScreenSleepController(private val activity: AppCompatActivity) {
         val dlg = warningDialog ?: return
         warningDialog = null
         runCatching { if (dlg.isShowing) dlg.dismiss() }
+    }
+
+    /**
+     * Tonal 2 inactivity-timeout sleep: confirms WEIGHT OFF via fresh telemetry before asking the
+     * bridge for real `SCREEN_OFF` (fan standby), falling back to [blankScreen] only if weight is
+     * confirmed off and native sleep is unavailable.
+     */
+    private suspend fun enterNativeSleepOrBlankFallback() {
+        val repo = app.repository
+        val generation = stopGeneration
+        repo.setEngageBlockedWhileAsleep(true)
+        val confirmation = repo.disableWeightAndConfirmOff()
+        if (generation != stopGeneration) return
+        if (confirmation != WeightOffConfirmation.Result.CONFIRMED_OFF) {
+            if (blankOverlay == null) engageGate.releaseWithoutOverlay()
+            IdleActivityTracker.noteActivity()
+            return
+        }
+        if (repo.requestNativeSleep()) {
+            if (generation == stopGeneration && blankOverlay == null) {
+                engageGate.releaseWithoutOverlay()
+            }
+            IdleActivityTracker.noteActivity()
+            return
+        }
+        if (generation != stopGeneration || activity.isFinishing || activity.isDestroyed ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            if (blankOverlay == null) engageGate.releaseWithoutOverlay()
+            return
+        }
+        if (blankOverlay == null) {
+            blankScreen()
+            if (blankOverlay == null) engageGate.releaseWithoutOverlay()
+        }
     }
 
     private fun blankScreen() {
